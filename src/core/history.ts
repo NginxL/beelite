@@ -142,28 +142,8 @@ export class HistoryStore {
 
   /** 受理一项操作：记录 accepted 并尝试保存（保存失败不抛出），返回记录编号 */
   async begin(s: HistoryStart): Promise<string> {
-    const id = `${this.now().toString(36)}-${randomBytes(4).toString('hex')}`;
-    const entry: StoredEntry = {
-      id,
-      instance: this.instance,
-      flavorId: s.flavorId,
-      root: s.root,
-      kind: s.kind,
-      status: 'accepted',
-      modId: s.modId ?? null,
-      target: s.target ?? null,
-      name: '',
-      batchId: s.batchId ?? null,
-      startedAt: this.now(),
-      finishedAt: null,
-      expectedFileId: s.expectedFileId ?? null,
-      previous: null,
-      installed: null,
-      message: '',
-      warnings: [],
-      truncated: false,
-    };
-    this.setText(entry, s.name, '', []);
+    const id = this.newId();
+    const entry = this.newEntry(id, s);
     this.active.set(id, entry);
     this.stage(entry);
     await this.flush();
@@ -183,6 +163,16 @@ export class HistoryStore {
   async record(s: HistoryStart, o: HistoryOutcome): Promise<void> {
     const id = await this.begin(s);
     await this.finish(id, o);
+  }
+
+  /** 批量记录未开始的项目：只进行一轮整文件读取与原子写入，避免停止批次时的写放大。 */
+  async recordMany(records: readonly { start: HistoryStart; outcome: HistoryOutcome }[]): Promise<void> {
+    if (records.length === 0) return;
+    for (const { start, outcome } of records) {
+      const base = this.newEntry(this.newId(), start);
+      this.stage(this.settle(base, outcome));
+    }
+    await this.flush();
   }
 
   /** 重新读取记录文件并保存尚未写入的记录 */
@@ -227,6 +217,35 @@ export class HistoryStore {
   }
 
   // ---------- 内部 ----------
+
+  private newId(): string {
+    return `${this.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+  }
+
+  private newEntry(id: string, s: HistoryStart): StoredEntry {
+    const entry: StoredEntry = {
+      id,
+      instance: this.instance,
+      flavorId: s.flavorId,
+      root: s.root,
+      kind: s.kind,
+      status: 'accepted',
+      modId: s.modId ?? null,
+      target: s.target ?? null,
+      name: '',
+      batchId: s.batchId ?? null,
+      startedAt: this.now(),
+      finishedAt: null,
+      expectedFileId: s.expectedFileId ?? null,
+      previous: null,
+      installed: null,
+      message: '',
+      warnings: [],
+      truncated: false,
+    };
+    this.setText(entry, s.name, '', []);
+    return entry;
+  }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.queue.then(fn, fn);

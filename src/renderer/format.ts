@@ -38,6 +38,11 @@ export function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
+/** 当前系统的文件管理器名称；测试环境没有 navigator 时沿用 macOS 文案。 */
+export function fileManagerLabel(): string {
+  return typeof navigator !== 'undefined' && /^Win/i.test(navigator.platform) ? '资源管理器' : '访达';
+}
+
 /** 去掉 Electron IPC 附加的前缀，只保留主进程给出的中文消息 */
 export function errMsg(err: unknown): string {
   let msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';

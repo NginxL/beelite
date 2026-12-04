@@ -44,6 +44,11 @@ export function isTransientError(err: unknown): boolean {
 }
 
 export function errorMessage(err: unknown): string {
+  const message = rawErrorMessage(err);
+  return process.platform === 'win32' ? message.replaceAll('访达', '资源管理器') : message;
+}
+
+function rawErrorMessage(err: unknown): string {
   if (err instanceof UserError) return err.message;
   if (err instanceof Error) {
     if (err.name === 'AbortError' || err.name === 'TimeoutError') return '操作已取消或超时';

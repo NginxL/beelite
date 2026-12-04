@@ -3,16 +3,16 @@
 // 调用方负责在同目录的写操作队列内调用；锁只能排除本应用自己的写入。读取前后与收尾的元数据复核只能发现部分外部修改，
 // 结果不是原子快照，也不承诺防住同权限的恶意并发替换。
 import { constants, type BigIntStats } from 'node:fs';
-import { lstat, open, opendir, realpath } from 'node:fs/promises';
+import { lstat, opendir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { HealthIssue, HealthIssueKind, HealthLimits, HealthReport, HealthSeverity, HealthUnavailableReason } from '../shared/health-types';
 import type { TocInfo } from '../shared/types';
 import { errorMessage } from './errors';
 import { getFlavor } from './flavors';
-import { inspectLayout, MAX_METADATA_BYTES } from './layout';
+import { inspectLayout, MAX_METADATA_BYTES, openNoFollow } from './layout';
 import { foldKey, isValidModuleName } from './paths';
 import { parseManifest, type Manifest } from './store';
-import { parseToc, selectToc } from './toc';
+import { mapLimited, parseToc, selectToc } from './toc';
 
 export const DEFAULT_HEALTH_LIMITS: Readonly<HealthLimits> = Object.freeze({
   maxEntries: 2000,
@@ -239,7 +239,7 @@ interface ScanContext {
 async function readRegularBounded(file: string, maxBytes: number, dev: bigint | null, budget: number): Promise<BoundedRead> {
   let fh;
   try {
-    fh = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fh = await openNoFollow(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
   } catch (err) {
     const code = errCode(err);
     if (code === 'ELOOP') return { kind: 'not-regular', code: 'symlink', bytes: 0 };
@@ -536,14 +536,15 @@ export async function scanAddonHealth(root: string, flavorId: number, interfaceN
     return unavailable('addons-unreadable', `插件目录无法读取：${errorMessage(err)}`);
   }
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  for (const e of entries) {
+  // 一级条目的 stat 互不依赖；按 entries 下标原地写结果，保持后续排序与 issue 顺序不变。
+  await mapLimited(entries, 8, async (e) => {
     try {
       const st = await lstat(path.join(l.addonsDir, e.name));
       e.kind = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other';
     } catch (err) {
       e.code = errCode(err);
     }
-  }
+  });
 
   const index = new Map<string, Entry[]>();
   for (const e of entries) {

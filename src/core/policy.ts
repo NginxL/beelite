@@ -59,6 +59,8 @@ export class PolicyStore {
   private queue: Promise<unknown> = Promise.resolve();
   /** 最近一次成功读取的暂停项；从未成功读取为 null */
   private cache: Map<string, PausedRecord> | null = null;
+  /** 按 flavor + root 索引暂停项，watch 快照无需为每个目录扫描全部策略。 */
+  private byTarget = new Map<string, string[]>();
   private error: string | null = NOT_LOADED;
   private readonly listeners = new Set<() => void>();
 
@@ -79,7 +81,7 @@ export class PolicyStore {
     return {
       error: this.error,
       isPaused: (f, root, modId) => cache.has(keyOf(f, root, modId)),
-      pausedIn: (f, root) => [...cache.values()].filter((r) => r.flavorId === f && r.root === root).map((r) => r.modId).sort(),
+      pausedIn: (f, root) => [...(this.byTarget.get(`${f}\n${root}`) ?? [])],
       all: () => [...cache.values()].map(({ flavorId, root, modId }) => ({ flavorId, root, modId })),
     };
   }
@@ -130,6 +132,45 @@ export class PolicyStore {
     });
   }
 
+  /** 跨设备迁移：返回实际新增的记录，供主进程写操作历史。 */
+  async mergePaused(records: readonly { flavorId: number; root: string; modId: string }[]): Promise<{ added: PausedRecord[] }> {
+    return this.enqueue(async () => {
+      const data = await this.load();
+      const next = new Map(data.paused);
+      const added: PausedRecord[] = [];
+      for (const r of records) {
+        if (!Number.isInteger(r.flavorId) || !path.isAbsolute(r.root) || !/^\d{1,12}$/.test(r.modId)) {
+          throw new UserError('迁移配置中的暂停项不合法，未写入任何设置', 'policy-import');
+        }
+        const key = keyOf(r.flavorId, r.root, r.modId);
+        if (next.has(key)) continue;
+        if (next.size >= this.limits.maxEntries) {
+          throw new UserError(`暂停更新记录将超过 ${this.limits.maxEntries} 个的上限，未写入迁移设置`, 'policy-limit');
+        }
+        const record = { flavorId: r.flavorId, root: r.root, modId: r.modId, pausedAt: this.now() };
+        next.set(key, record);
+        added.push(record);
+      }
+      if (added.length === 0) return { added };
+      const text = JSON.stringify({ ...data.extra, schema: 1, paused: [...next.values()] }, null, 1);
+      if (Buffer.byteLength(text, 'utf8') > this.limits.maxFileBytes) {
+        throw new UserError('迁移后的更新策略将超过大小上限，未保存，原设置保持不变', 'policy-limit');
+      }
+      try {
+        await this.write(this.file, text);
+      } catch (err) {
+        throw new UserError(`保存迁移的更新策略失败，原设置保持不变：${errorMessage(err)}`, 'policy-write');
+      }
+      this.accept(next, null);
+      return { added };
+    });
+  }
+
+  /** 兼容既有调用：只返回新增条数。 */
+  async importPaused(records: readonly { flavorId: number; root: string; modId: string }[]): Promise<number> {
+    return (await this.mergePaused(records)).added.length;
+  }
+
   // ---------- 内部 ----------
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -142,7 +183,20 @@ export class PolicyStore {
   private accept(paused: Map<string, PausedRecord> | null, error: string | null): void {
     const prev = this.cache;
     const changed = error !== this.error || (paused !== null && (prev === null || !sameKeys(prev, paused)));
-    if (paused !== null) this.cache = paused;
+    if (paused !== null) {
+      this.cache = paused;
+      if (changed || this.byTarget.size === 0) {
+        const index = new Map<string, string[]>();
+        for (const r of paused.values()) {
+          const k = `${r.flavorId}\n${r.root}`;
+          const list = index.get(k);
+          if (list) list.push(r.modId);
+          else index.set(k, [r.modId]);
+        }
+        for (const list of index.values()) list.sort();
+        this.byTarget = index;
+      }
+    }
     this.error = error;
     if (!changed) return;
     for (const fn of this.listeners) {

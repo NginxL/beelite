@@ -78,7 +78,7 @@ export function checkEntryList(entries: readonly ManifestEntry[], what: string, 
   const byKey = new Map<string, ManifestEntry>();
   let total = 0;
   for (const e of entries) {
-    if (typeof e.path !== 'string' || !e.path.split('/').every(isSafeSegment)) throw invalidInput(what, `路径不合法：${JSON.stringify(e.path)}`);
+    if (typeof e.path !== 'string' || !e.path.split('/').every((seg) => isSafeSegment(seg))) throw invalidInput(what, `路径不合法：${JSON.stringify(e.path)}`);
     if (limits && depth(e.path) > limits.maxDepth) throw invalidInput(what, `「${e.path}」层数超过上限`);
     if (e.type !== 'dir' && e.type !== 'file') throw invalidInput(what, `「${e.path}」类型不合法`);
     if (e.type === 'file') {

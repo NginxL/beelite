@@ -9,7 +9,7 @@
 //   node scripts/release-appcast.mjs --zip release/BeeLite-0.1.3-arm64-mac.zip
 //   （e2e）node scripts/release-appcast.mjs --mode e2e --zip <zip> --account <测试账户> --download-url <url> --out <目录> --feed <url> --key <公钥> [--notes <说明文件>]
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -85,8 +85,12 @@ async function main() {
     run(sign, ['--account', account, feedPath]);
     run(sign, ['--account', account, '--verify', feedPath]);
 
-    const sums = [`${await sha256(zip)}  ${zipName}`, `${await sha256(feedPath)}  appcast.xml`].join('\n');
-    await writeFile(path.join(outDir, 'SHA256SUMS'), `${sums}\n`);
+    const sums = [`${await sha256(zip)}  ${zipName}`, `${await sha256(feedPath)}  appcast.xml`];
+    for (const name of [`BeeLite-${shortVersion}-x64-win.exe`, `BeeLite-${shortVersion}-x64-win.zip`]) {
+      const file = path.join(PROJECT_ROOT, 'release', name);
+      if (existsSync(file)) sums.push(`${await sha256(file)}  ${name}`);
+    }
+    await writeFile(path.join(outDir, 'SHA256SUMS'), `${sums.join('\n')}\n`);
     if (notes) await writeFile(path.join(outDir, 'RELEASE_NOTES.txt'), `${notes}\n`);
     const notesLine = notes ? `更新说明取自 ${notesFile}（${notes.length} 字符），已写入 feed 与 RELEASE_NOTES.txt` : '未写入更新说明';
     console.log(`[appcast] ${feedPath}\n  版本 ${shortVersion}（${version}），${length} 字节\n  下载地址 ${url}\n  ${notesLine}\n  签名公钥与包内 SUPublicEDKey 一致；归档与 feed 签名已校验；SHA256SUMS 已写入`);

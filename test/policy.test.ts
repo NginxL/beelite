@@ -113,3 +113,30 @@ test('策略：达到上限时拒绝新增、不淘汰旧暂停项；恢复不�
     await cleanup(base);
   }
 });
+
+test('策略：迁移导入按本机目录合并去重，一次原子写入并保留未知字段', async () => {
+  const { base, file } = await setup();
+  try {
+    await writeFile(file, JSON.stringify({ schema: 1, paused: [], note: 'keep' }));
+    let writes = 0;
+    const p = new PolicyStore(file, {
+      write: async (f, text) => { writes++; await writeFileAtomic(f, text); },
+    });
+    await p.set(F, A, '1', true);
+    writes = 0;
+    const added = await p.importPaused([
+      { flavorId: F, root: A, modId: '1' },
+      { flavorId: F, root: A, modId: '2' },
+      { flavorId: F, root: A, modId: '3' },
+    ]);
+    assert.equal(added, 2);
+    assert.equal(writes, 1);
+    assert.deepEqual([...(await p.pausedIn(F, A))].sort(), ['1', '2', '3']);
+    assert.equal(await p.importPaused([{ flavorId: F, root: A, modId: '2' }]), 0);
+    const raw = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(raw.note, 'keep');
+    assert.equal(await new PolicyStore(file).isPaused(F, A, '3'), true);
+  } finally {
+    await cleanup(base);
+  }
+});

@@ -8,6 +8,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { AddonManager } from '../src/core/manager';
 import { NewBeeBoxProvider } from '../src/core/provider';
+import { isDefaultWowDirectory } from '../src/core/platform';
 import { cleanupRunDir, createRunDir } from './smoke-dir';
 
 const FOREVER = 9;
@@ -26,7 +27,7 @@ function step(msg: string) {
 }
 
 async function main() {
-  if (smokeParent.startsWith('/Applications')) throw new Error('SMOKE_PARENT 不能位于 /Applications');
+  if (isDefaultWowDirectory(smokeParent)) throw new Error('SMOKE_PARENT 不能位于魔兽世界默认安装目录');
   smokeDir = await createRunDir(smokeParent);
   const root = path.join(smokeDir, '_forever_');
   const addons = path.join(root, 'Interface', 'AddOns');

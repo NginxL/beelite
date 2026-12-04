@@ -14,10 +14,10 @@ function deferred<T = void>() {
 
 const tick = () => new Promise((r) => setImmediate(r));
 
-test('写通道清单：恰好 21 个，包含会触发恢复的 local:state、写更新策略、操作记录、WTF 备份（含会写占用标记的重新校验）、WTF 恢复与诊断报告的通道，不含只读通道（含账号与角色列表、未完成的恢复）与备份取消', () => {
-  assert.equal(MUTATING_CHANNELS.size, 21);
+test('写通道清单：恰好 24 个，包含会触发恢复的 local:state、写更新策略、操作记录、配置迁移、WTF 备份（含会写占用标记的重新校验）、WTF 恢复与诊断报告的通道，不含只读通道（含账号与角色列表、未完成的恢复）与备份取消', () => {
+  assert.equal(MUTATING_CHANNELS.size, 24);
   for (const c of [
-    'profile:bind', 'profile:unbind', 'local:state', 'addon:install', 'addon:update', 'addon:updateAll', 'addon:uninstall', 'addon:uninstallFolder', 'trash:restore', 'trash:purge', 'policy:set', 'history:retry',
+    'profile:bind', 'profile:unbind', 'local:state', 'addon:install', 'addon:update', 'addon:updateAll', 'addon:uninstall', 'addon:uninstallFolder', 'trash:restore', 'trash:purge', 'policy:set', 'history:retry', 'profileSync:export', 'profileSync:preview', 'profileSync:apply',
     'backup:configure', 'backup:disable', 'backup:run', 'backup:verify',
     'restore:preview', 'restore:apply', 'restore:resolve', 'diagnostic:preview', 'diagnostic:save',
   ]) {

@@ -149,11 +149,47 @@ export function assertMetadataFits(text: string, what: string): void {
   }
 }
 
-/** 读取小型元数据文件；O_NOFOLLOW 保证不会跟随符号链接，文件不存在返回 null */
+function noFollowEloop(p: string): NodeJS.ErrnoException {
+  const err = new Error(`打开路径时检测到链接或替换：${p}`) as NodeJS.ErrnoException;
+  err.code = 'ELOOP';
+  return err;
+}
+
+/**
+ * 不跟随最终路径项的打开助手。POSIX 直接使用 O_NOFOLLOW；Windows 的 libuv 可能没有该标志，
+ * 因此先 lstat 排除 Node 可见的链接/reparse point，打开后再用 dev:ino 复核仍是同一项。
+ * 可选 platform 仅用于在非 Windows 主机上测试 Windows 分支。
+ */
+export async function openNoFollow(
+  p: string,
+  flags: number,
+  mode?: number,
+  platform: NodeJS.Platform = process.platform,
+): Promise<FileHandle> {
+  if (platform !== 'win32') {
+    const noFollowFlags = flags | (constants.O_NOFOLLOW ?? 0);
+    return mode === undefined ? open(p, noFollowFlags) : open(p, noFollowFlags, mode);
+  }
+
+  const before = await lstat(p, { bigint: true });
+  if (before.isSymbolicLink()) throw noFollowEloop(p);
+  const windowsFlags = flags & ~(constants.O_NOFOLLOW ?? 0);
+  const fh = mode === undefined ? await open(p, windowsFlags) : await open(p, windowsFlags, mode);
+  try {
+    const after = await fh.stat({ bigint: true });
+    if (after.dev !== before.dev || after.ino !== before.ino) throw noFollowEloop(p);
+    return fh;
+  } catch (err) {
+    await fh.close().catch(() => undefined);
+    throw err;
+  }
+}
+
+/** 读取小型元数据文件；打开助手保证不会跟随符号链接，文件不存在返回 null */
 export async function readFileNoFollow(p: string): Promise<string | null> {
   let fh;
   try {
-    fh = await open(p, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fh = await openNoFollow(p, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return null;
@@ -170,7 +206,9 @@ export async function readFileNoFollow(p: string): Promise<string | null> {
   }
 }
 
-export async function syncDir(dir: string): Promise<void> {
+export async function syncDir(dir: string, platform: NodeJS.Platform = process.platform): Promise<void> {
+  // Windows 对目录句柄执行 fsync 可能返回 EPERM；文件内容仍由调用方的 fh.sync() 持久化。
+  if (platform === 'win32') return;
   try {
     const fh = await open(dir, 'r');
     try {
@@ -179,7 +217,7 @@ export async function syncDir(dir: string): Promise<void> {
       await fh.close();
     }
   } catch {
-    // 某些文件系统不支持目录 fsync，忽略
+    // POSIX 的尽力同步语义保持不变：某些文件系统不支持目录 fsync 时忽略。
   }
 }
 
@@ -192,15 +230,15 @@ const TEMP_ATTEMPTS = 5;
  * - 显式 tmp：只有 manager 提交 manifest 时使用（Interface/.beelite/manifest.json.tmp.part），这是本应用在自己数据目录中
  *   保留的固定路径，残留只可能是之前中断留下的半成品，因此沿用“先删除再独占创建”的语义。其他调用方不要传入 tmp。
  */
-async function createTemp(target: string, tmp?: string): Promise<{ tmpPath: string; fh: FileHandle }> {
+async function createTemp(target: string, tmp: string | undefined, mode: number): Promise<{ tmpPath: string; fh: FileHandle }> {
   if (tmp !== undefined) {
     await unlink(tmp).catch(() => undefined);
-    return { tmpPath: tmp, fh: await open(tmp, 'wx', 0o644) };
+    return { tmpPath: tmp, fh: await open(tmp, 'wx', mode) };
   }
   for (let attempt = 1; ; attempt++) {
     const tmpPath = `${target}.${randomBytes(4).toString('hex')}.tmp`;
     try {
-      return { tmpPath, fh: await open(tmpPath, 'wx', 0o644) };
+      return { tmpPath, fh: await open(tmpPath, 'wx', mode) };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || attempt >= TEMP_ATTEMPTS) throw err;
     }
@@ -211,8 +249,8 @@ async function createTemp(target: string, tmp?: string): Promise<{ tmpPath: stri
  * 写临时文件 + fsync + rename，保证读者只看到完整的旧内容或新内容。临时文件的创建规则见 createTemp。
  * 写入、fsync 或 rename 失败时只删除本次创建、且身份（dev:ino）仍相同的临时文件；无法确认身份时保留，不删除任何其他文件。
  */
-export async function writeFileAtomic(target: string, data: string, tmp?: string): Promise<void> {
-  const { tmpPath, fh } = await createTemp(target, tmp);
+export async function writeFileAtomic(target: string, data: string, tmp?: string, mode = 0o644): Promise<void> {
+  const { tmpPath, fh } = await createTemp(target, tmp, mode);
   let created: string | null = null;
   try {
     try {
@@ -248,7 +286,7 @@ const READ_CHUNK = 64 * 1024;
 export async function readBoundedFile(p: string, maxBytes: number): Promise<string | null> {
   let fh;
   try {
-    fh = await open(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fh = await openNoFollow(p, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return null;

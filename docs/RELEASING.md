@@ -55,7 +55,10 @@
    npm run typecheck
    npm test
    npm run dist          # 打包并校验 release/mac-arm64/BeeLite.app
+   npm run dist:win      # Windows x64 NSIS + ZIP，并执行 scripts/verify-win.mjs
    ```
+
+   `dist:win` 可在 macOS 上交叉构建，但只证明产物结构、PE 架构和 asar 内容。发布前还必须在 Windows 10/11 x64 实机检查安装/覆盖升级、`%APPDATA%\BeeLite` 保留、目录绑定、插件安装与回收站、迁移导入、WTF 备份/恢复和诊断保存；杀软占用、UNC/网络盘、exFAT 与 OneDrive 占位文件单独验收。Windows 使用手动覆盖升级，不生成或上传 Sparkle appcast。
 
 3. 生成并签名 appcast（只在本地生成文件，不上传）：
 
@@ -65,7 +68,7 @@
 
    脚本会解压安装包并执行产物校验；按安装包的版本号读取 `release-notes/<版本>.txt`（缺失或为空时失败，生产模式不接受 `--notes`）；用 `generate_keys --account app.beelite.addons -p` 只读查询签名账户的公钥，与安装包内置的 `SUPublicEDKey` 不一致时直接失败（避免发布客户端会拒绝的更新）；用 Keychain 中的私钥签名安装包并立即校验该签名；生成 `release/appcast.xml`（包含版本号、最低 macOS 13.0.0、arm64 要求和下载地址 `https://github.com/NginxL/beelite/releases/download/v<版本>/<文件名>`；生产模式不接受指向其他地址的 `--download-url`），在条目中写入纯文本说明后对 appcast 签名并立即校验，写出 `release/SHA256SUMS`，并把同一份说明另存为 `release/RELEASE_NOTES.txt`。
 
-4. 先把源码与文档提交并推送，在 GitHub 上新建 tag 为 `v<版本>`、目标为该次提交完整 SHA 的 **draft** Release，说明使用同一份文本（例如 `gh release create v<版本> --draft --target <完整 SHA> --notes-file release/RELEASE_NOTES.txt …`），上传 `BeeLite-<版本>-arm64-mac.zip`、`appcast.xml` 和 `SHA256SUMS`（不要上传 `latest-mac.yml`、blockmap 或 `RELEASE_NOTES.txt`）。
+4. 先把源码与文档提交并推送，在 GitHub 上新建 tag 为 `v<版本>`、目标为该次提交完整 SHA 的 **draft** Release，说明使用同一份文本（例如 `gh release create v<版本> --draft --target <完整 SHA> --notes-file release/RELEASE_NOTES.txt …`），上传 `BeeLite-<版本>-arm64-mac.zip`、`BeeLite-<版本>-x64-win.exe`、`BeeLite-<版本>-x64-win.zip`、`appcast.xml` 和包含 Windows 资产的 `SHA256SUMS`（不要上传 `latest-mac.yml`、Windows `latest.yml`、blockmap 或 `RELEASE_NOTES.txt`）。
 5. 从 draft 的资产地址下载回这三个文件，核对 SHA256 后再发布 Release，并确认它是 latest。发布后 `releases/latest/download/appcast.xml` 会立即指向新版本：用匿名请求下载它，再用 `sign_update --account app.beelite.addons --verify appcast.xml` 确认 feed 签名有效，并核对其中的版本号、下载地址、文件长度，以及 `<description sparkle:format="plain-text">` 的内容与 `release-notes/<版本>.txt` 一致。
 6. 撤回或纠正有问题的版本：
    - Sparkle 只会提供比已安装版本更新的版本，**不会降级**。已经更新到问题版本的用户，不会因为 latest 改动而回到旧版本。要修复他们，只能发布一个版本号更高、带有效签名 appcast 的修复版本。

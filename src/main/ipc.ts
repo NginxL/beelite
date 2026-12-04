@@ -1,10 +1,11 @@
 // IPC 处理：校验发送方与每个参数，界面只传 flavorId / 插件编号 / 目录名等标量，路径全部由主进程解析。
 import { app, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent, type WebContents } from 'electron';
+import { randomBytes } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   ActivityReservation, ActivitySnapshot, AddonWatchSnapshot, AppConfig, BackupOutcome, BackupConfigResult, BackupScope, BackupTaskSnapshot, ClientUpdateState, DiagPreviewResult, DiagSaveResult, ExpectedRecord, FlavorInfo, HealthReport,
-  HistoryKind, HistoryStatusView, HistoryVersion, InstalledRecord, LocalState, OpResult, ProfileInfo, RestoreAck, RestoreResolveAck, SearchQuery, SortOrder, TaskEvent, TaskPhase,
+  HistoryKind, HistoryStatusView, HistoryVersion, InstalledRecord, LocalState, OpResult, ProfileInfo, ProfileSyncAddon, ProfileSyncExportResult, ProfileSyncImportResult, ProfileSyncPreviewResult, ProfileSyncSnapshot, RestoreAck, RestoreResolveAck, SearchQuery, SortOrder, TaskEvent, TaskPhase,
 } from '../shared/types';
 import { ActivityRegistry } from '../core/activity';
 import { AddonUpdateWatch, type WatchClock } from '../core/addon-watch';
@@ -18,6 +19,9 @@ import { guardHandler, type MutationGate } from '../core/gate';
 import type { HistoryOutcome, HistoryStart, HistoryStore } from '../core/history';
 import { AddonManager, type InstallExpect, type InstallResult, type ManagerOptions } from '../core/manager';
 import { isValidModuleName } from '../core/paths';
+import { readBoundedFile, writeFileAtomic } from '../core/layout';
+import { defaultWowRoots, sameRoot } from '../core/platform';
+import { isExportSourceRoot, missingProfileAddons, normalizeProfileText, parseProfileSync, PROFILE_SYNC_LIMITS, serializeProfileSync } from '../core/profile-sync';
 import type { PolicyStore } from '../core/policy';
 import { inspectPickedRoot, SettingsStore } from '../core/profiles';
 import { NewBeeBoxProvider } from '../core/provider';
@@ -28,7 +32,7 @@ import { WtfRestoreService, type WtfRestoreServiceOptions } from '../core/wtf-re
 
 const ORDERS: readonly SortOrder[] = ['ranking', 'update', 'total_download', 'favourite'];
 const FINAL_PHASES: ReadonlySet<TaskPhase> = new Set(['done', 'failed', 'cancelled']);
-const WOW_APP_DIR = '/Applications/World of Warcraft';
+const SYNC_TOKEN_TTL_MS = 10 * 60 * 1000;
 
 export const APP_ORIGIN = 'app://beelite';
 
@@ -51,6 +55,11 @@ function folderArg(v: unknown): string {
 /** 界面期望的目标目录：只用于与主进程解析出的绑定目录比对，绝不作为写入路径 */
 function expectedRootArg(v: unknown): string {
   if (typeof v !== 'string' || v.length === 0 || v.length > 4096 || v.includes('\0') || !path.isAbsolute(v)) throw new UserError('目标目录参数无效');
+  return v;
+}
+/** 迁移预览凭证：48 位十六进制随机数 */
+function syncTokenArg(v: unknown): string {
+  if (typeof v !== 'string' || !/^[0-9a-f]{48}$/.test(v)) throw new UserError('迁移确认凭证无效，请重新预览', 'profile-sync-token');
   return v;
 }
 /** 客户端新版本的构建号：只用于与当前可更新的构建比对 */
@@ -254,6 +263,8 @@ export class AppService {
   private interfaceRefs = new Map<number, number | null>();
   /** 进行中的健康检查（按 游戏版本 + 目录）：重复请求复用同一次检查，不并发扫描同一目录 */
   private readonly healthRuns = new Map<string, Promise<HealthReport>>();
+  /** 已展示给用户、等待确认的迁移快照；apply 时一次性消费，不接受界面传入的路径。 */
+  private pendingSync: { token: string; snapshot: ProfileSyncSnapshot; roots: Map<number, string>; expiresAt: number } | null = null;
   /** 可选的 WTF 配置备份（默认关闭）；退出时由 main 先调用 shutdown() 中止任务，再由退出保护等待闸门排空 */
   readonly backup: WtfBackupService;
   /** 最近一次推送的备份任务快照；只来自内存中的任务状态，不扫描备份位置 */
@@ -577,6 +588,16 @@ export class AppService {
     if (win && !win.isDestroyed()) win.webContents.send('task:event', ev);
   }
 
+  /** 启动引导：只返回内置版本定义，不访问网络，让本地插件界面先可用。 */
+  bootstrapConfig(): AppConfig {
+    return this.offlineConfig(null, true);
+  }
+
+  private offlineConfig(configError: string | null, pending = false): AppConfig {
+    const flavors: FlavorInfo[] = FLAVORS.map((f) => ({ id: f.id, name: f.name, versions: [], interfaceNumber: null, online: false }));
+    return { flavors, categories: [], defaultFlavorId: DEFAULT_FLAVOR_ID, configError, ...(pending ? { configPending: true } : {}) };
+  }
+
   async config(): Promise<AppConfig> {
     try {
       const cfg = await this.deps.provider.getConfig();
@@ -589,9 +610,214 @@ export class AppService {
     } catch (err) {
       // 配置不可用：健康检查的适配参考值未知，不沿用旧值
       this.interfaceRefs = new Map();
-      const flavors = FLAVORS.map((f) => ({ id: f.id, name: f.name, versions: [], interfaceNumber: null, online: false }));
-      return { flavors, categories: [], defaultFlavorId: DEFAULT_FLAVOR_ID, configError: `无法获取插件库配置：${errorMessage(err)}。本地插件管理仍可使用。` };
+      return this.offlineConfig(`无法获取插件库配置：${errorMessage(err)}。本地插件管理仍可使用。`);
     }
+  }
+
+  /** 导出可跨平台迁移的插件清单与暂停设置；单个目录失败只警告，不阻塞其余数据。 */
+  async exportProfileSync(): Promise<ProfileSyncExportResult | null> {
+    const settings = await this.deps.settings.load();
+    const warnings: string[] = [];
+    const bindings: { flavorId: number; root: string }[] = [];
+    const paused: { flavorId: number; modId: string }[] = [];
+    const addons: ProfileSyncAddon[] = [];
+    for (const [key, root] of Object.entries(settings.bindings)) {
+      const flavorId = Number(key);
+      const flavorName = getFlavor(flavorId)?.name ?? String(flavorId);
+      if (!getFlavor(flavorId)) continue;
+      if (!isExportSourceRoot(root)) {
+        warnings.push(`${flavorName}：来源目录格式无法写入迁移包，已跳过`);
+        continue;
+      }
+      bindings.push({ flavorId, root });
+      try {
+        const ids = await this.deps.policy.pausedIn(flavorId, root);
+        for (const modId of ids) paused.push({ flavorId, modId });
+      } catch (err) {
+        warnings.push(`${flavorName}：暂停设置未能导出（${errorMessage(err)}）`);
+      }
+      try {
+        const manifest = await this.manager.readManifestFor(root);
+        for (const p of Object.values(manifest.projects)) {
+          if (p.flavorId !== flavorId) continue;
+          addons.push({
+            flavorId: p.flavorId,
+            modId: p.modId,
+            fileId: p.fileId,
+            // 名称与版本是展示字段：旧记录中的控制字符或超长文本在导出时清理，严格校验只用于导入。
+            name: normalizeProfileText(p.name, PROFILE_SYNC_LIMITS.maxNameBytes, p.modId),
+            version: normalizeProfileText(p.version, PROFILE_SYNC_LIMITS.maxVersionBytes),
+            // 导入只使用编号；目录列表不参与重装，避免旧平台的异常目录名导致整个导出失败。
+            folders: [],
+          });
+        }
+      } catch (err) {
+        warnings.push(`${flavorName}：插件清单未能导出（${errorMessage(err)}）`);
+      }
+    }
+    const text = serializeProfileSync({
+      exportedAt: Date.now(),
+      appVersion: normalizeProfileText(this.deps.diagnostics.appVersion, PROFILE_SYNC_LIMITS.maxAppVersionBytes, '0.0.0'),
+      platform: process.platform,
+      bindings,
+      paused,
+      addons,
+    });
+    const win = this.deps.getWindow();
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const defaultPath = path.join(app.getPath('documents'), `BeeLite-profile-${stamp}.json`);
+    const opts: Electron.SaveDialogOptions = {
+      title: '导出插件与设置迁移包',
+      defaultPath,
+      filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
+    };
+    const picked = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+    if (picked.canceled || !picked.filePath) return null;
+    try {
+      // 保存框已由系统征求覆盖确认；原子替换避免失败时留下半个 JSON，0600 仅在 POSIX 生效。
+      await writeFileAtomic(picked.filePath, text, undefined, 0o600);
+    } catch (err) {
+      throw new UserError(`保存迁移包失败：${errorMessage(err)}`);
+    }
+    return { file: picked.filePath, bindings: bindings.length, paused: paused.length, addons: addons.length, warnings };
+  }
+
+  /** 只读解析并生成导入预览；此阶段绝不写暂停策略。 */
+  async previewProfileSync(): Promise<ProfileSyncPreviewResult | null> {
+    const win = this.deps.getWindow();
+    const opts: Electron.OpenDialogOptions = {
+      title: '选择插件与设置迁移包',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON 配置文件', extensions: ['json'] }],
+    };
+    const picked = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    if (picked.canceled || !picked.filePaths[0]) return null;
+    let text: string | null;
+    try {
+      text = await readBoundedFile(picked.filePaths[0], PROFILE_SYNC_LIMITS.maxJsonBytes);
+    } catch (err) {
+      throw new UserError(`无法读取迁移包：${errorMessage(err)}`);
+    }
+    if (text === null) throw new UserError('迁移包不存在或不是普通文件');
+    const snapshot = parseProfileSync(text);
+    const settings = await this.deps.settings.load();
+    const { roots, skippedFlavorIds } = this.profileSyncRoots(snapshot, settings.bindings);
+    const diff = await this.profileSyncDiff(snapshot, roots);
+    const token = randomBytes(24).toString('hex');
+    this.pendingSync = { token, snapshot, roots, expiresAt: Date.now() + SYNC_TOKEN_TTL_MS };
+    const pausedCandidates = snapshot.paused.filter((p) => roots.has(p.flavorId)).length;
+    return {
+      token,
+      mappedFlavorIds: [...roots.keys()].sort((a, b) => a - b),
+      skippedFlavorIds,
+      pausedCandidates,
+      ...diff,
+    };
+  }
+
+  /** 用户确认预览后应用：逐插件占用，和全部更新 / 单项更新互斥；写暂停并记录操作历史。 */
+  async applyProfileSync(token: string): Promise<ProfileSyncImportResult> {
+    if (!/^[0-9a-f]{48}$/.test(token)) throw new UserError('迁移确认凭证无效，请重新预览', 'profile-sync-token');
+    const pending = this.pendingSync;
+    this.pendingSync = null;
+    if (!pending || pending.token !== token || pending.expiresAt < Date.now()) {
+      throw new UserError('迁移预览已过期或已使用，请重新选择文件', 'profile-sync-token');
+    }
+    const settings = await this.deps.settings.load();
+    const { roots, skippedFlavorIds } = this.profileSyncRoots(pending.snapshot, settings.bindings);
+    const sameBindings = roots.size === pending.roots.size && [...pending.roots].every(([fid, oldRoot]) => {
+      const current = roots.get(fid);
+      return current !== undefined && sameRoot(oldRoot, current);
+    });
+    if (!sameBindings) throw new UserError('预览后游戏目录绑定已变更，未写入迁移设置，请重新预览', 'target');
+
+    const records = pending.snapshot.paused.flatMap((p) => {
+      const root = roots.get(p.flavorId);
+      return root ? [{ flavorId: p.flavorId, root, modId: p.modId }] : [];
+    });
+    const releases: (() => void)[] = [];
+    try {
+      for (const r of records) releases.push(this.activity.reserveProject(r.flavorId, r.root, r.modId, 'policy'));
+    } catch (err) {
+      for (const release of releases.reverse()) release();
+      throw new UserError(`迁移设置未写入：${errorMessage(err)}。请等待正在进行的更新结束后重试`, 'busy');
+    }
+    let added: { flavorId: number; root: string; modId: string }[] = [];
+    try {
+      const merged = await this.deps.policy.mergePaused(records);
+      added = merged.added;
+      const byTarget = new Map<string, typeof added>();
+      for (const r of added) {
+        const key = `${r.flavorId}\n${r.root}`;
+        const group = byTarget.get(key);
+        if (group) group.push(r);
+        else byTarget.set(key, [r]);
+      }
+      const historyEntries: { start: HistoryStart; outcome: HistoryOutcome }[] = [];
+      for (const group of byTarget.values()) {
+        const first = group[0];
+        if (group.length > 20) {
+          // 大批量导入只保留一条汇总，避免数百条 pending 记录触发 500 条淘汰并挤掉旧历史。
+          historyEntries.push({
+            start: { flavorId: first.flavorId, root: first.root, kind: 'pause', modId: null, name: '迁移暂停设置' },
+            outcome: { status: 'succeeded', message: `通过跨设备迁移配置暂停 ${group.length} 个插件的更新` },
+          });
+          continue;
+        }
+        for (const r of group) {
+          historyEntries.push({
+            start: { flavorId: r.flavorId, root: r.root, kind: 'pause', modId: r.modId, name: this.names.get(r.modId) ?? `插件 ${r.modId}` },
+            outcome: { status: 'succeeded', message: '通过跨设备迁移配置暂停更新' },
+          });
+        }
+      }
+      if (historyEntries.length > 0) await this.deps.history.recordMany(historyEntries);
+    } finally {
+      for (const release of releases.reverse()) release();
+    }
+    const diff = await this.profileSyncDiff(pending.snapshot, roots);
+    return {
+      mappedFlavorIds: [...roots.keys()].sort((a, b) => a - b),
+      skippedFlavorIds,
+      pausedAdded: added.length,
+      ...diff,
+    };
+  }
+
+  private profileSyncRoots(snapshot: ProfileSyncSnapshot, bindings: Record<string, string>): { roots: Map<number, string>; skippedFlavorIds: number[] } {
+    const wanted = new Set<number>();
+    for (const list of [snapshot.bindings, snapshot.paused, snapshot.addons]) {
+      for (const item of list) wanted.add(item.flavorId);
+    }
+    const roots = new Map<number, string>();
+    const skippedFlavorIds: number[] = [];
+    for (const flavorId of [...wanted].sort((a, b) => a - b)) {
+      const root = bindings[String(flavorId)];
+      if (getFlavor(flavorId) && root) roots.set(flavorId, root);
+      else skippedFlavorIds.push(flavorId);
+    }
+    return { roots, skippedFlavorIds };
+  }
+
+  private async profileSyncDiff(snapshot: ProfileSyncSnapshot, roots: Map<number, string>): Promise<Pick<ProfileSyncImportResult, 'missing' | 'installedCount' | 'errors'>> {
+    const installed = new Map<number, Set<string>>();
+    const errors: string[] = [];
+    for (const [flavorId, root] of roots) {
+      try {
+        const manifest = await this.manager.readManifestFor(root);
+        installed.set(flavorId, new Set(Object.keys(manifest.projects)));
+      } catch (err) {
+        errors.push(`${getFlavor(flavorId)?.name ?? flavorId}：${errorMessage(err)}`);
+      }
+    }
+    const missing = missingProfileAddons(snapshot, installed)
+      .filter((a) => installed.has(a.flavorId))
+      .map((a) => ({ ...a, root: roots.get(a.flavorId)! }));
+    let installedCount = 0;
+    for (const a of snapshot.addons) if (installed.get(a.flavorId)?.has(a.modId)) installedCount++;
+    return { missing, installedCount, errors };
   }
 
   private async boundRoot(flavorId: number): Promise<string> {
@@ -606,7 +832,7 @@ export class AppService {
    */
   private async targetRoot(flavorId: number, expected: string): Promise<string> {
     const root = await this.boundRoot(flavorId);
-    if (root !== expected) throw new UserError('游戏目录绑定已变更，未做任何改动，请刷新后重试', 'target');
+    if (!sameRoot(root, expected)) throw new UserError('游戏目录绑定已变更，未做任何改动，请刷新后重试', 'target');
     return root;
   }
 
@@ -615,10 +841,16 @@ export class AppService {
     // 先确认设置文件可读取，避免选完目录才报错
     await this.deps.settings.load();
     const win = this.deps.getWindow();
-    let defaultPath = WOW_APP_DIR;
+    const wowRoots = defaultWowRoots();
+    let defaultPath: string | undefined = wowRoots[0];
     if (flavor.expectedDir) {
-      const candidate = path.join(WOW_APP_DIR, flavor.expectedDir);
-      if (await stat(candidate).then((s) => s.isDirectory(), () => false)) defaultPath = candidate;
+      for (const base of wowRoots) {
+        const candidate = path.join(base, flavor.expectedDir);
+        if (await stat(candidate).then((s) => s.isDirectory(), () => false)) {
+          defaultPath = candidate;
+          break;
+        }
+      }
     }
     const openOpts: Electron.OpenDialogOptions = {
       title: `选择「${flavor.name}」的游戏目录`,
@@ -657,7 +889,7 @@ export class AppService {
   /** 解除绑定：当前绑定必须仍是界面期望的目录；实际写入在绑定短占位内 */
   private async unbind(flavorId: number, expected: string): Promise<ProfileInfo> {
     const current = (await this.deps.settings.profile(flavorId)).root;
-    if (current !== expected) throw new UserError('游戏目录绑定已变更，未做任何改动，请刷新后重试', 'target');
+    if (!current || !sameRoot(current, expected)) throw new UserError('游戏目录绑定已变更，未做任何改动，请刷新后重试', 'target');
     return this.bindingWrite(flavorId, [current], () => this.deps.settings.bind(flavorId, null, current));
   }
 
@@ -812,7 +1044,10 @@ export class AppService {
         flavorId,
         // 批次已占用该目录：期间不受理暂停与恢复，检查前读取一次即可；策略无法读取时整个批次不开始
         paused: () => this.deps.policy.pausedIn(flavorId, root),
-        isStillBound: async () => (await this.deps.settings.profile(flavorId)).root === root,
+        isStillBound: async () => {
+          const current = (await this.deps.settings.profile(flavorId)).root;
+          return current !== null && sameRoot(current, root);
+        },
         // 批次已在写入闸门内：强制新检查排在自动检查之前、不等待闸门，避免与自动检查叠加并发
         check: (r, f) => this.watch.check(f, r, { fresh: true }),
         // 计划确定后登记每一项（排队中，推送一次快照），开始处理时沿用同一个任务编号
@@ -847,12 +1082,10 @@ export class AppService {
         this.emit({ ...t, phase: 'cancelled', flavorId, root, modId, message: '全部更新已停止，这一项未处理', rev: this.activity.endTask(t.taskId) });
       }
       batch.release();
-      for (const [modId, t] of stopped) {
-        await this.deps.history.record(
-          { flavorId, root, kind: 'update', modId, name: t.label, batchId: batch.batchId },
-          { status: 'not-processed', message: '全部更新已停止，这一项未处理' },
-        );
-      }
+      await this.deps.history.recordMany(stopped.map(([modId, t]) => ({
+        start: { flavorId, root, kind: 'update' as const, modId, name: t.label, batchId: batch.batchId },
+        outcome: { status: 'not-processed' as const, message: '全部更新已停止，这一项未处理' },
+      })));
     }
   }
 
@@ -905,6 +1138,7 @@ export class AppService {
     handle('addon:watchState', async () => this.watch.snapshot());
     handle('addon:activityState', async () => this.activity.snapshot());
     handle('config:get', () => this.config());
+    handle('config:bootstrap', async () => this.bootstrapConfig());
     handle('mods:search', async (q) => {
       const r = await this.deps.provider.search(queryArg(q));
       for (const it of r.items) this.names.set(it.id, it.name);
@@ -1015,6 +1249,9 @@ export class AppService {
     });
     handle('history:status', async () => this.deps.history.status());
     handle('history:retry', async () => this.deps.history.retry());
+    handle('profileSync:export', () => this.exportProfileSync());
+    handle('profileSync:preview', () => this.previewProfileSync());
+    handle('profileSync:apply', (token) => this.applyProfileSync(syncTokenArg(token)));
     // 只读健康检查：只接收游戏版本与期望目录（比对用），不接受任何路径或参考值
     handle('health:check', async (f, root) => this.healthCheck(flavorArg(f), expectedRootArg(root)));
     // WTF 配置备份：不经过插件写操作的占用与本地状态刷新；启用 / 关闭 / 备份 / 校验在闸门内（整个 Promise 含收尾），取消不入闸

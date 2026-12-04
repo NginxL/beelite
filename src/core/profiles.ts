@@ -5,6 +5,8 @@ import type { ProfileInfo } from '../shared/types';
 import { errorMessage, UserError } from './errors';
 import { FLAVORS, getFlavor } from './flavors';
 import { pathExists, writeFileAtomic } from './layout';
+import { foldKey } from './paths';
+import { sameRoot } from './platform';
 
 export interface Settings {
   schema: 1;
@@ -92,11 +94,12 @@ export class SettingsStore {
 
   private async doBind(flavorId: number, root: string | null, expectCurrent?: string | null): Promise<ProfileInfo> {
     const s = await this.load();
-    if (expectCurrent !== undefined && (s.bindings[String(flavorId)] ?? null) !== expectCurrent) {
+    const current = s.bindings[String(flavorId)] ?? null;
+    if (expectCurrent !== undefined && (expectCurrent === null ? current !== null : current === null || !sameRoot(current, expectCurrent))) {
       throw new UserError('游戏目录绑定已变更，未做任何改动，请刷新后重试', 'target');
     }
     if (root) {
-      const other = Object.entries(s.bindings).find(([fid, r]) => Number(fid) !== flavorId && r === root);
+      const other = Object.entries(s.bindings).find(([fid, r]) => Number(fid) !== flavorId && sameRoot(r, root));
       if (other) throw new UserError(`该目录已绑定给「${getFlavor(Number(other[0]))?.name ?? other[0]}」，同一目录不能用于两个游戏版本`);
       s.bindings[String(flavorId)] = root;
     }
@@ -138,12 +141,12 @@ export async function inspectPickedRoot(picked: string, flavorId: number, otherB
   const name = path.basename(real);
   // 同一个目录只能属于一个游戏版本，避免不同版本的插件混装进同一个 AddOns
   for (const [fid, r] of Object.entries(otherBindings)) {
-    if (Number(fid) !== flavorId && r === real) {
+    if (Number(fid) !== flavorId && sameRoot(r, real)) {
       throw new UserError(`该目录已绑定给「${getFlavor(Number(fid))?.name ?? fid}」，不能同时用于「${flavor?.name ?? flavorId}」。请选择对应版本自己的目录，或先解除另一版本的绑定。`);
     }
   }
   // 已核验的版本目录名选反了（例如把 _forever_ 选给正式服）直接拒绝
-  const owner = FLAVORS.find((f) => f.expectedDir === name);
+  const owner = FLAVORS.find((f) => f.expectedDir !== null && foldKey(f.expectedDir) === foldKey(name));
   if (owner && owner.id !== flavorId) {
     throw new UserError(`${name} 是「${owner.name}」的游戏目录，不能绑定给「${flavor?.name ?? flavorId}」。`);
   }

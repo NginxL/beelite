@@ -25,14 +25,14 @@ body {
   min-height: 660px;
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei UI", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
   user-select: none;
 }
 button, input, select { font: inherit; color: inherit; }
 .hidden { display: none !important; }
-.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, Cascadia Mono, Consolas, monospace; font-size: 13px; }
 
 /* 深色滚动条 */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -118,7 +118,7 @@ select:focus { border-color: var(--accent); }
 .dir-path {
   min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 5px 10px; border-radius: var(--radius-sm); background: var(--panel);
-  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px;
+  font-family: ui-monospace, "SF Mono", Menlo, Cascadia Mono, Consolas, monospace; font-size: 12px;
   user-select: text;
 }
 .dir-path.dir-empty { color: var(--warn); font-family: inherit; }
@@ -381,7 +381,7 @@ select:focus { border-color: var(--accent); }
 .folders[open] summary::before { transform: rotate(90deg); }
 .folders summary:hover { color: var(--text); }
 .folder-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.folder { padding: 1px 7px; border-radius: 5px; background: #262a31; color: #c3c7cc; font-family: ui-monospace, "SF Mono", Menlo, monospace; user-select: text; }
+.folder { padding: 1px 7px; border-radius: 5px; background: #262a31; color: #c3c7cc; font-family: ui-monospace, "SF Mono", Menlo, Cascadia Mono, Consolas, monospace; user-select: text; }
 .folder-missing { background: var(--danger-soft); color: #f08482; }
 .folder-icon {
   width: 40px; height: 40px; flex: none; border-radius: var(--radius-sm);
@@ -425,6 +425,7 @@ select:focus { border-color: var(--accent); }
 .history-warnings { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #f3c34a; white-space: pre-wrap; user-select: text; }
 /* 配置备份：路径与说明可选中复制；列表与警告限高滚动 */
 .backup-page-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.backup-head-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .backup-body { flex: 1; min-height: 0; padding-right: 4px; display: flex; flex-direction: column; }
 .backup-title { font-size: 14px; font-weight: 600; margin-right: auto; }
 .backup-source { flex: none; display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; font-size: 12px; color: var(--muted); user-select: text; }
@@ -540,7 +541,7 @@ select:focus { border-color: var(--accent); }
 .modal-detail {
   margin: 12px 0 0; padding: 8px 12px 8px 28px; max-height: 160px; overflow-y: auto;
   background: var(--panel-2); border-radius: var(--radius-sm);
-  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; color: var(--muted);
+  font-family: ui-monospace, "SF Mono", Menlo, Cascadia Mono, Consolas, monospace; font-size: 12px; color: var(--muted);
 }
 .modal-notes {
   margin: 12px 0 0; padding: 10px 12px; max-height: 240px; overflow-y: auto;
@@ -588,7 +589,7 @@ select:focus { border-color: var(--accent); }
 .restore-item-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 4px; }
 .restore-reason {
   padding: 6px 10px; border-radius: var(--radius-sm); background: var(--panel-2);
-  font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; user-select: text;
+  font-family: ui-monospace, "SF Mono", Menlo, Cascadia Mono, Consolas, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; user-select: text;
 }
 .restore-receipts { max-height: 140px; }
 /* 诊断报告页：独立模块的容器（模块自身的样式在 diagnostics.css） */

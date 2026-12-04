@@ -48,6 +48,8 @@ export interface WtfRestoreServiceOptions {
   freeBytes?: (dir: string) => Promise<number>;
   /** 测试注入：时钟（凭证有效期） */
   now?: () => number;
+  /** 目录同步平台策略；生产默认 process.platform，测试可在 macOS 注入 win32。 */
+  platform?: NodeJS.Platform;
 }
 
 /** 预览凭证在内存中的私有记录（不交给界面） */
@@ -163,6 +165,7 @@ function parseHold(text: string): HoldProof | null {
 export async function cleanupSafetyPartial(
   limits: { maxEntries: number; maxDepth: number },
   p: { base: string; entries: ManifestEntry[]; parentChain: string[]; baseId: string; createdIds: ReadonlyMap<string, string> },
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string | null> {
   const st = await lstat(p.base).catch((err: unknown) => (errCode(err) === 'ENOENT' ? null : Promise.reject(err)));
   if (!st) return null;
@@ -175,7 +178,7 @@ export async function cleanupSafetyPartial(
     for (const w of tree.walk) {
       if (p.createdIds.get(w.rel) !== idOf(w.st)) return kept(`「${w.rel}」不是本次创建的那一个`);
     }
-    const r = await removeVerifiedTree(tree);
+    const r = await removeVerifiedTree(tree, undefined, platform);
     if (r.kept) return `${r.kept}（恢复前备份的临时目录：${p.base}）`;
     if (r.unsynced) return r.unsynced;
     return null;
@@ -199,6 +202,7 @@ export class WtfRestoreService {
   private readonly bridge: RestoreBridge;
   private readonly probe: (pid: number) => PidState;
   private readonly now: () => number;
+  private readonly platform: NodeJS.Platform;
   /** 绑定修改的代次：每次进入或离开绑定写入段都递增，之前的预览一律作废 */
   private bindingGen = 0;
   /** 进行中的绑定写入段（涉及的目录） */
@@ -213,7 +217,14 @@ export class WtfRestoreService {
     this.bridge = backup.restoreBridge();
     this.probe = opts.probePid ?? probePid;
     this.now = opts.now ?? (() => Date.now());
-    this.txn = new WtfRestoreTxn({ registryFile: opts.registryFile, limits: this.bridge.limits, hooks: opts.hooks, probePid: this.probe });
+    this.platform = opts.platform ?? process.platform;
+    this.txn = new WtfRestoreTxn({
+      registryFile: opts.registryFile,
+      limits: this.bridge.limits,
+      hooks: opts.hooks,
+      probePid: this.probe,
+      platform: this.platform,
+    });
   }
 
   // ---------- 绑定修改的短占位 ----------
@@ -555,7 +566,7 @@ export class WtfRestoreService {
     });
     held.lock = lock;
     this.ownHoldTokens.add(token);
-    await syncDirStrict(ctr.path, '备份位置的占用标记');
+    await syncDirStrict(ctr.path, '备份位置的占用标记', this.platform);
     const proof: HoldProof = { ...intent, id: lock.id };
     await ctx.recordHold(JSON.stringify(proof));
     held.proof = proof;
@@ -588,8 +599,8 @@ export class WtfRestoreService {
       if (!ctx.safetySnapshotId) throw new UserError('缺少恢复前备份的编号', 'restore-unsafe');
       B.phase(task, 'safety-copy');
       const out = await B.copy(task, rec, ctr, lock, {
-        scope: ALL_SCOPE, id: ctx.safetySnapshotId, restoreTx: ctx.txid, syncDirStrict: (d) => syncDirStrict(d, '恢复前备份'),
-        ledger: { rootId: null, entries: new Map() }, cleanupPartial: (p) => cleanupSafetyPartial(B.limits, p),
+        scope: ALL_SCOPE, id: ctx.safetySnapshotId, restoreTx: ctx.txid, syncDirStrict: (d) => syncDirStrict(d, '恢复前备份', this.platform),
+        ledger: { rootId: null, entries: new Map() }, cleanupPartial: (p) => cleanupSafetyPartial(B.limits, p, this.platform),
       });
       if (!sameEntries(out.manifest.entries, plan.baseline.entries)) {
         throw changed(`恢复前备份 ${ctx.safetySnapshotId} 已保留，但它与预览时的当前 WTF 不一致（WTF 在预览之后被改动）`);
@@ -672,7 +683,7 @@ export class WtfRestoreService {
     if (state === 'changed') return `备份位置的占用标记已被改动，已保留：${file}`;
     if (state === 'match' && p.id && !(await unlinkIfSame(file, p.id))) return `无法删除备份位置的占用标记，已保留：${file}`;
     try {
-      await syncDirStrict(p.containerPath, '备份位置占用标记的删除');
+      await syncDirStrict(p.containerPath, '备份位置占用标记的删除', this.platform);
     } catch (err) {
       return `备份位置的占用标记已删除，但删除结果未能确认写入磁盘（${errorMessage(err)}）：${file}`;
     }

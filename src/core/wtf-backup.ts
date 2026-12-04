@@ -34,8 +34,9 @@ import type {
 import { MAX_BACKUP_SCOPE_CHARACTERS as MAX_SCOPE_CHARACTERS } from '../shared/backup-types';
 import { errorMessage, SimulatedCrash, UserError } from './errors';
 import { writeAll } from './fsio';
-import { syncDir } from './layout';
+import { openNoFollow, syncDir } from './layout';
 import { foldKey, isSafeSegment } from './paths';
+import { rootKey } from './platform';
 
 const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
@@ -86,8 +87,9 @@ export const SNAPSHOT_EXTRA_ENTRIES = 64;
 const CONTAINER_FIXED_ENTRIES = 64;
 const CHUNK = 1 * MiB;
 const PROGRESS_INTERVAL_MS = 200;
-export const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-export const CREATE_FLAGS =constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
+// 读取不跟随链接由 openNoFollow 统一处理；O_EXCL 创建点保留原有排他与不覆盖语义。
+export const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK;
+export const CREATE_FLAGS =constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
 
 export type BackupStep =
   | 'source-enumerate'
@@ -161,11 +163,11 @@ function fmtBytes(n: number): string {
   return `${n} 字节`;
 }
 
-/** child 是否等于 parent 或位于其下（按大小写与 Unicode 无关的比较键） */
+/** child 是否等于 parent 或位于其下；保护比较在所有平台保持大小写不敏感，并按路径段判断。 */
 function within(child: string, parent: string): boolean {
-  const c = foldKey(child);
-  const p = foldKey(parent);
-  return c === p || c.startsWith(p.endsWith('/') ? p : `${p}/`);
+  const c = rootKey(child, path, true);
+  const p = rootKey(parent, path, true);
+  return c === p || c.startsWith(p.endsWith(path.sep) ? p : `${p}${path.sep}`);
 }
 
 function newTaskId(): string {
@@ -322,7 +324,7 @@ export function withNotes(err: unknown, notes: string[]): unknown {
 export async function readMeta(p: string, max: number, label: string, signal?: AbortSignal): Promise<{ data: Buffer; st: BigIntStats } | null> {
   let fh: FileHandle;
   try {
-    fh = await open(p, READ_FLAGS);
+    fh = await openNoFollow(p, READ_FLAGS);
   } catch (err) {
     const c = errCode(err);
     if (c === 'ENOENT') return null;
@@ -716,7 +718,7 @@ export async function hashHandle(fh: FileHandle, limit: number, onOver: () => Us
 async function openSourceFile(abs: string, rel: string, expect: BigIntStats): Promise<FileHandle> {
   let fh: FileHandle;
   try {
-    fh = await open(abs, READ_FLAGS);
+    fh = await openNoFollow(abs, READ_FLAGS);
   } catch (err) {
     const c = errCode(err);
     if (c === 'ELOOP') throw unsupported('WTF', rel, '是符号链接');
@@ -743,7 +745,7 @@ export async function hashStoredFile(abs: string, rel: string, size: number, exp
   const mismatch = (what: string) => new UserError(`「${rel}」${what}`, 'backup-mismatch');
   let fh: FileHandle;
   try {
-    fh = await open(abs, READ_FLAGS);
+    fh = await openNoFollow(abs, READ_FLAGS);
   } catch (err) {
     const c = errCode(err);
     if (c === 'ENOENT') throw mismatch('不存在');
@@ -885,7 +887,7 @@ export function parseManifest(buf: Buffer, expectedId: string, limits: BackupLim
   for (const e of raw.entries as unknown[]) {
     if (!isPlainObject(e) || typeof e.path !== 'string') throw badManifest('条目');
     const segs = e.path.split('/');
-    if (segs.length > limits.maxDepth || !segs.every(isSafeSegment)) throw badManifest('路径');
+    if (segs.length > limits.maxDepth || !segs.every((seg) => isSafeSegment(seg))) throw badManifest('路径');
     const key = foldKey(e.path);
     if (kinds.has(key)) throw badManifest('路径重复');
     if (e.type === 'dir') {

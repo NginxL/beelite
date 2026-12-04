@@ -115,8 +115,24 @@ function unwrap(resp: unknown): unknown {
   return resp.data;
 }
 
+/** 等待共享请求，但只让当前调用方响应自己的取消；不会取消其他等待者。 */
+function waitForConfig<T>(request: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return request;
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([request, aborted]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
 export class NewBeeBoxProvider {
   private configCache: { at: number; value: RemoteConfig } | null = null;
+  /** 多个插件同时检查更新时共享同一次配置请求，避免冷启动瞬间重复下载 modconfig。 */
+  private configFlight: Promise<RemoteConfig> | null = null;
 
   constructor(private readonly fetchFn?: FetchFn) {}
 
@@ -125,7 +141,24 @@ export class NewBeeBoxProvider {
   }
 
   async getConfig(force = false, signal?: AbortSignal): Promise<RemoteConfig> {
+    signal?.throwIfAborted();
     if (!force && this.configCache && Date.now() - this.configCache.at < CONFIG_TTL_MS) return this.configCache.value;
+    if (!force && this.configFlight) return waitForConfig(this.configFlight, signal);
+
+    // 合并冷启动并发：共享请求不绑定某一个调用方的取消信号；请求本身仍有 15 秒超时。
+    // 每个等待者用 race 立即响应自己的取消，共享请求继续供其他调用方使用。
+    const request = this.fetchConfig(force ? signal : undefined);
+    if (!force) {
+      this.configFlight = request;
+      const clear = () => {
+        if (this.configFlight === request) this.configFlight = null;
+      };
+      request.then(clear, clear);
+    }
+    return waitForConfig(request, signal);
+  }
+
+  private async fetchConfig(signal?: AbortSignal): Promise<RemoteConfig> {
     const raw = await requestJson(CONFIG_URL, undefined, { fetchFn: this.fetchFn, signal });
     const value = parseConfig(raw);
     this.configCache = { at: Date.now(), value };

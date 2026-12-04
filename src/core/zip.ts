@@ -112,7 +112,7 @@ export async function extractAddonZip(zipPath: string, destDir: string, limits: 
     if (rel === '') return void decisions.push({ kind: 'skip' });
     if (Buffer.byteLength(rel, 'utf8') > 1024) reject(`路径过长：${rel.slice(0, 80)}…`);
     const segs = rel.split('/');
-    if (!segs.every(isSafeSegment) || segs[0].includes(':')) reject(`包含不安全的路径：${JSON.stringify(raw)}`);
+    if (!segs.every((seg) => isSafeSegment(seg, 'win32')) || segs[0].includes(':')) reject(`包含不安全的路径：${JSON.stringify(raw)}`);
 
     if ((entry.versionMadeBy >> 8) === 3) {
       const mode = (entry.externalFileAttributes >>> 16) & S_IFMT;
@@ -140,14 +140,19 @@ export async function extractAddonZip(zipPath: string, destDir: string, limits: 
     }
     seen.set(key, { name: rel, isDir, size, crc: entry.crc32 });
 
-    // 目录/文件同名冲突与父目录大小写一致性
-    for (let i = 1; i <= (isDir ? segs.length : segs.length - 1); i++) {
-      const parentRel = segs.slice(0, i).join('/');
-      const pk = foldKey(parentRel);
-      if (fileKeys.has(pk)) reject(`文件与目录同名：${parentRel}`);
-      const actual = dirActual.get(pk);
-      if (actual !== undefined && actual !== parentRel) reject(`包含仅大小写不同的目录：${parentRel}`);
-      dirActual.set(pk, parentRel);
+    // 目录/文件同名冲突与父目录大小写一致性。最深父目录已通过校验时，其祖先也必然已通过，
+    // 常见插件包的后续文件可跳过逐层重建字符串与重复哈希。
+    const parentRel = isDir ? null : segs.slice(0, -1).join('/');
+    const parentKnown = parentRel !== null && dirActual.get(foldKey(parentRel)) === parentRel;
+    if (!parentKnown) {
+      for (let i = 1; i <= (isDir ? segs.length : segs.length - 1); i++) {
+        const ancestorRel = segs.slice(0, i).join('/');
+        const pk = foldKey(ancestorRel);
+        if (fileKeys.has(pk)) reject(`文件与目录同名：${ancestorRel}`);
+        const actual = dirActual.get(pk);
+        if (actual !== undefined && actual !== ancestorRel) reject(`包含仅大小写不同的目录：${ancestorRel}`);
+        dirActual.set(pk, ancestorRel);
+      }
     }
     if (!isDir) {
       if (dirActual.has(key)) reject(`文件与目录同名：${rel}`);

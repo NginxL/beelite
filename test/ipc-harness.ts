@@ -101,7 +101,7 @@ async function invoke(channel: string, ...args: unknown[]): Promise<unknown> {
 }
 
 const fakeElectron = {
-  app: { getVersion: () => '0.0.0-test', isPackaged: false },
+  app: { getVersion: () => '0.0.0-test', isPackaged: false, getPath: () => require('node:os').tmpdir() },
   ipcMain: { handle: (channel: string, fn: Handler) => void stub.handlers.set(channel, fn) },
   dialog: {
     showMessageBox: async (...a: unknown[]) => {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { SparkleBridge } from '../core/client-update';
 
 export function loadSparkleBridge(): { bridge: SparkleBridge | null; reason?: string } {
+  if (process.platform === 'win32') return { bridge: null, reason: 'Windows 版暂不支持应用内自动更新，请从 GitHub Releases 下载新版覆盖安装；插件与设置数据会保留' };
   if (process.platform !== 'darwin' || process.arch !== 'arm64') return { bridge: null, reason: '客户端自动更新仅支持 Apple 芯片的 Mac' };
   if (!app.isPackaged) return { bridge: null, reason: '开发运行时不提供客户端自动更新' };
   const addon = path.join(process.resourcesPath, '..', 'Frameworks', 'beelite_sparkle.node');

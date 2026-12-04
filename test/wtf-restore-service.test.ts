@@ -52,7 +52,7 @@ async function readTree(dir: string): Promise<Record<string, string>> {
   return out;
 }
 
-async function setup(limits?: Partial<BackupLimits>) {
+async function setup(limits?: Partial<BackupLimits>, platform: NodeJS.Platform = process.platform) {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), 'azercube-restore-svc-')));
   const root = path.join(base, 'games', '_classic_');
   const root2 = path.join(base, 'games', '_classic_era_');
@@ -79,6 +79,7 @@ async function setup(limits?: Partial<BackupLimits>) {
       probePid: (pid) => (pid === DEAD ? 'gone' : 'alive'),
       freeBytes: async () => free.bytes,
       now: () => clock.now,
+      platform,
     });
     return { backup, restore };
   };
@@ -134,6 +135,67 @@ test('all：预览给出冻结凭证与差异；执行恢复为备份时的 WTF�
     assert.deepEqual((await f.restore.restorePending()).items, []);
     // 恢复之后可以照常备份
     assert.ok(await snapshot(f));
+  } finally {
+    await f.done();
+  }
+});
+
+test('win32 正常恢复：目录 fsync 跳过不产生 pending，登记清空且可再次恢复', async () => {
+  const f = await setup(undefined, 'win32');
+  try {
+    const id = await snapshot(f);
+    await writeFile(path.join(f.wtf, 'Config.wtf'), 'cfg-win32-1');
+    const p = await f.restore.restorePreview(9, f.root, id);
+    const r = await f.restore.restoreApply(p.token, ACK);
+    assert.equal(r.outcome, 'committed', r.message);
+    assert.equal(r.cleanupPending, false, r.warnings.join('\n'));
+    assert.deepEqual((await f.restore.txn.registry.load()).entries, []);
+    assert.deepEqual((await f.restore.restorePending()).items, []);
+
+    await writeFile(path.join(f.wtf, 'Config.wtf'), 'cfg-win32-2');
+    const p2 = await f.restore.restorePreview(9, f.root, id);
+    const r2 = await f.restore.restoreApply(p2.token, ACK);
+    assert.equal(r2.outcome, 'committed', r2.message);
+    assert.equal(r2.cleanupPending, false, r2.warnings.join('\n'));
+    assert.deepEqual((await f.restore.txn.registry.load()).entries, []);
+    assert.deepEqual((await f.restore.restorePending()).items, []);
+  } finally {
+    await f.done();
+  }
+});
+
+test('win32 committed 中断后处理：按 finalized 收尾、登记为空、无 pending，并可再次恢复', async () => {
+  const f = await setup(undefined, 'win32');
+  try {
+    const id = await snapshot(f);
+    await writeFile(path.join(f.wtf, 'Config.wtf'), 'cfg-win32-before-crash');
+    const p = await f.restore.restorePreview(9, f.root, id);
+    f.hook.fn = (n) => {
+      if (n === 'committed') throw new SimulatedCrash(n);
+    };
+    await assert.rejects(f.restore.restoreApply(p.token, ACK), (err: unknown) => err instanceof SimulatedCrash);
+    f.hook.fn = null;
+    await f.backup.shutdown();
+    await orphanAll(f);
+
+    const next = f.make();
+    const view = await next.restore.restorePending();
+    assert.equal(view.items.length, 1);
+    const txid = view.items[0].txid as string;
+    const r = await next.restore.restoreResolve(txid, RACK);
+    assert.equal(r.outcome, 'finalized', r.message);
+    assert.deepEqual((await next.restore.txn.registry.load()).entries, []);
+    assert.deepEqual((await next.restore.restorePending()).items, []);
+    await assert.rejects(stat(path.join(f.root, CONTROL_DIR, TARGET_LOCK)), { code: 'ENOENT' });
+
+    await writeFile(path.join(f.wtf, 'Config.wtf'), 'cfg-win32-after-resolve');
+    const p2 = await next.restore.restorePreview(9, f.root, id);
+    const r2 = await next.restore.restoreApply(p2.token, ACK);
+    assert.equal(r2.outcome, 'committed', r2.message);
+    assert.equal(r2.cleanupPending, false, r2.warnings.join('\n'));
+    assert.deepEqual((await next.restore.txn.registry.load()).entries, []);
+    assert.deepEqual((await next.restore.restorePending()).items, []);
+    await next.backup.shutdown();
   } finally {
     await f.done();
   }

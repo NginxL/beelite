@@ -1,14 +1,15 @@
 // 艾泽魔方 · AzerCube 主进程（内部身份 BeeLite）：窗口、本地页面协议、安全策略、启动恢复与客户端更新。
-import { app, BrowserWindow, Menu, powerMonitor, protocol, session, type WebContents } from 'electron';
+import { app, BrowserWindow, dialog, Menu, powerMonitor, protocol, session, type MenuItemConstructorOptions, type WebContents } from 'electron';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ClientUpdater } from '../core/client-update';
 import { createQuitGuard, MutationGate } from '../core/gate';
 import { HistoryStore } from '../core/history';
 import { PolicyStore } from '../core/policy';
-import { BRAND_NAME, displayName, resolveUserData } from '../core/identity';
+import { BRAND_NAME, BRAND_NAME_EN, displayName, resolveUserData } from '../core/identity';
 import { inspectPickedRoot, SettingsStore } from '../core/profiles';
 import { NewBeeBoxProvider } from '../core/provider';
+import { isDefaultWowDirectory } from '../core/platform';
 import { FLAVORS } from '../core/flavors';
 import { recoverBoundRoots } from '../core/startup';
 import { loadSparkleBridge } from './client-update';
@@ -112,22 +113,46 @@ function hardenContents(contents: WebContents): void {
 }
 
 function buildMenu(): void {
-  Menu.setApplicationMenu(
-    Menu.buildFromTemplate([
+  const edit: MenuItemConstructorOptions = {
+    label: '编辑',
+    submenu: [
+      { role: 'undo', label: '撤销' }, { role: 'redo', label: '重做' }, { type: 'separator' },
+      { role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' }, { role: 'selectAll', label: '全选' },
+    ],
+  };
+  const window: MenuItemConstructorOptions = {
+    label: '窗口',
+    submenu: [{ role: 'minimize', label: '最小化' }, { role: 'reload', label: '重新载入' }, { role: 'close', label: '关闭' }],
+  };
+  const update: MenuItemConstructorOptions = { label: '检查客户端更新…', click: () => clientUpdater?.check() };
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
       {
         label: BRAND_NAME,
         submenu: [
-          { role: 'about', label: `关于${BRAND_NAME}` },
-          { label: '检查客户端更新…', click: () => clientUpdater?.check() },
-          { type: 'separator' },
-          { role: 'hide', label: '隐藏' },
-          { role: 'quit', label: `退出${BRAND_NAME}` },
+          { role: 'about', label: `关于${BRAND_NAME}` }, update, { type: 'separator' },
+          { role: 'hide', label: '隐藏' }, { role: 'quit', label: `退出${BRAND_NAME}` },
         ],
       },
-      { label: '编辑', submenu: [{ role: 'undo', label: '撤销' }, { role: 'redo', label: '重做' }, { type: 'separator' }, { role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' }, { role: 'selectAll', label: '全选' }] },
-      { label: '窗口', submenu: [{ role: 'minimize', label: '最小化' }, { role: 'reload', label: '重新载入' }, { role: 'close', label: '关闭' }] },
-    ]),
-  );
+      edit,
+      window,
+    ]));
+    return;
+  }
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: '文件', submenu: [update, { type: 'separator' }, { role: 'quit', label: `退出${BRAND_NAME}` }] },
+    edit,
+    window,
+    {
+      label: '帮助',
+      submenu: [{
+        label: `关于${BRAND_NAME}`,
+        click: () => void dialog.showMessageBox({
+          type: 'info', title: `关于${BRAND_NAME}`, message: `${BRAND_NAME} · ${BRAND_NAME_EN}`, detail: `版本 ${app.getVersion()}`,
+        }),
+      }],
+    },
+  ]));
 }
 
 /** 测试模式：仅在同时设置了隔离的用户数据目录时，允许通过 BEELITE_TEST_BIND="9=/tmp/x/_forever_" 预先绑定目录 */
@@ -140,7 +165,7 @@ async function applyTestBindings(settings: SettingsStore): Promise<void> {
     try {
       const s = await settings.load();
       const insp = await inspectPickedRoot(m[2], Number(m[1]), s.bindings);
-      if (insp.root.startsWith('/Applications/World of Warcraft')) {
+      if (isDefaultWowDirectory(insp.root)) {
         console.warn('[BeeLite] 测试绑定拒绝使用真实游戏目录：', insp.root);
         continue;
       }

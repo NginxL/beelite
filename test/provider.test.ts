@@ -27,6 +27,54 @@ function provider(handler: Handler, calls?: Parameters<typeof fakeFetch>[1]) {
   );
 }
 
+test('配置：并发冷启动合并为一次请求，成功后在 TTL 内复用', async () => {
+  let requests = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const fetchFn: FetchFn = async (url) => {
+    assert.ok(url.endsWith('/modconfig.json'));
+    requests++;
+    await gate;
+    return new Response(JSON.stringify(config), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const p = new NewBeeBoxProvider(fetchFn);
+  const pending = Array.from({ length: 8 }, () => p.getConfig());
+  await Promise.resolve();
+  assert.equal(requests, 1);
+  release();
+  const values = await Promise.all(pending);
+  assert.equal(values.length, 8);
+  assert.ok(values.every((v) => v.flavors.length > 0));
+  await p.getConfig();
+  assert.equal(requests, 1);
+});
+
+test('配置合并：一个等待方取消立即失败，另一个仍复用同一次请求', async () => {
+  let requests = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const p = new NewBeeBoxProvider(async () => {
+    requests++;
+    await gate;
+    return new Response(JSON.stringify(config), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const ac = new AbortController();
+  const cancelled = p.getConfig(false, ac.signal);
+  const survivor = p.getConfig();
+  await Promise.resolve();
+  assert.equal(requests, 1);
+  ac.abort();
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('取消没有立即生效')), 500);
+  });
+  await Promise.race([assert.rejects(cancelled, (e: Error) => e.name === 'AbortError'), timeout]);
+  if (timer) clearTimeout(timer);
+  release();
+  assert.ok((await survivor).flavors.length > 0);
+  assert.equal(requests, 1);
+});
+
 test('搜索：请求参数与真实响应形状映射，不携带任何账号或客户端标识', async () => {
   const calls: Parameters<typeof fakeFetch>[1] = [];
   const p = provider(() => fixture('api-search-forever.json'), calls);

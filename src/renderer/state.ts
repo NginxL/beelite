@@ -101,8 +101,17 @@ export function isBlocked(): boolean {
   return state.local?.dir?.status === 'blocked';
 }
 
+let managedIndexLocal: LocalState | null = null;
+let managedIndex = new Map<string, ManagedProjectView>();
+
+/** 当前本地列表的 modId 索引；state.local 被替换时重建，避免批次中每行 O(M) 查找。 */
 export function findManaged(modId: string): ManagedProjectView | undefined {
-  return state.local?.managed.find((p) => p.modId === modId);
+  const local = state.local;
+  if (local !== managedIndexLocal) {
+    managedIndexLocal = local;
+    managedIndex = new Map((local?.managed ?? []).map((p) => [p.modId, p]));
+  }
+  return managedIndex.get(modId);
 }
 
 // ---------- 操作目标（操作前记录，确认后复核） ----------
@@ -169,13 +178,40 @@ export function policyBlock(): string | null {
   return null;
 }
 
+let pausedIndexWatch: AddonWatchSnapshot | null = null;
+let pausedIndex = new Map<string, Set<string>>();
+
+function pausedTargetSet(t: Target): Set<string> | undefined {
+  const w = state.watch;
+  if (!w) return undefined;
+  if (w !== pausedIndexWatch) {
+    pausedIndexWatch = w;
+    pausedIndex = new Map<string, Set<string>>();
+    // pausedAll 存在时是权威全量列表；只有旧快照缺少它时才回退到各目录条目。
+    if (Array.isArray(w.pausedAll)) {
+      for (const r of w.pausedAll) {
+        const k = `${r.flavorId}\n${r.root}`;
+        const set = pausedIndex.get(k) ?? new Set<string>();
+        set.add(r.modId);
+        pausedIndex.set(k, set);
+      }
+    } else {
+      for (const e of w.entries) {
+        const k = `${e.flavorId}\n${e.root}`;
+        const set = pausedIndex.get(k) ?? new Set<string>();
+        for (const modId of e.paused ?? []) set.add(modId);
+        pausedIndex.set(k, set);
+      }
+    }
+  }
+  return pausedIndex.get(`${t.flavorId}\n${t.root}`);
+}
+
 /** 这个插件在当前目标（版本 + 目录）上已暂停更新（按主进程快照中的全部暂停项） */
 export function isPaused(modId: string): boolean {
   const t = currentTarget();
   if (!t || !state.watch) return false;
-  const all = state.watch.pausedAll;
-  if (all) return all.some((r) => r.flavorId === t.flavorId && r.root === t.root && r.modId === modId);
-  return !!currentWatchEntry()?.paused?.includes(modId);
+  return pausedTargetSet(t)?.has(modId) ?? false;
 }
 
 /**
@@ -354,9 +390,34 @@ export function activityUnknown(): boolean {
   return state.activity === null;
 }
 
+type ActivityBatch = ActivitySnapshot['batches'][number];
+let activityIndexSnapshot: ActivitySnapshot | null = null;
+let taskIndex = new Map<string, ActivityTask[]>();
+let reservationIndex = new Set<string>();
+let batchIndex = new Map<string, ActivityBatch>();
+
+function activityIndexes(): void {
+  const s = state.activity;
+  if (s === activityIndexSnapshot) return;
+  activityIndexSnapshot = s;
+  taskIndex = new Map<string, ActivityTask[]>();
+  reservationIndex = new Set<string>();
+  batchIndex = new Map<string, ActivityBatch>();
+  if (!s) return;
+  for (const task of s.tasks) {
+    const key = `${targetKey(task)}\n${task.modId}`;
+    const list = taskIndex.get(key);
+    if (list) list.push(task);
+    else taskIndex.set(key, [task]);
+  }
+  for (const r of s.reservations) reservationIndex.add(`${targetKey(r)}\n${r.modId}`);
+  for (const b of s.batches) batchIndex.set(targetKey(b), b);
+}
+
 /** 这个目标上进行中的任务（来自主进程状态；已收到终态的不算） */
 function activeTask(t: Target, modId: string): ActivityTask | undefined {
-  return state.activity?.tasks.find((x) => x.modId === modId && onTarget(x, t) && !endedTasks.has(x.taskId));
+  activityIndexes();
+  return taskIndex.get(`${targetKey(t)}\n${modId}`)?.find((x) => !endedTasks.has(x.taskId));
 }
 
 /** 任务的下载进度：取快照与更新的任务事件中较新的一方 */
@@ -380,12 +441,14 @@ export function rowTask(modId: string, t: Target | null = currentTarget()): RowT
 
 /** 目标上进行中的全部更新（主进程状态） */
 function batchOf(t: Target): { stage: 'checking' | 'running' } | undefined {
-  return state.activity?.batches.find((b) => onTarget(b, t));
+  activityIndexes();
+  return batchIndex.get(targetKey(t));
 }
 
 /** 目标上已受理、尚未结束的单个插件写操作（主进程状态） */
 export function isReserved(t: Target, modId: string): boolean {
-  return !!state.activity?.reservations.some((r) => r.modId === modId && onTarget(r, t));
+  activityIndexes();
+  return reservationIndex.has(`${targetKey(t)}\n${modId}`);
 }
 
 /** 目标（默认当前目标）正在全部更新：本界面已发起，或主进程有该目标的批次 */

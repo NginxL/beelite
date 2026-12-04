@@ -1,5 +1,6 @@
 // 本地 WTF 恢复的磁盘工具：严格同步、持久写入、整树核对、按清单复制、只删除已核对的内容、目标占用标记。
-// - 严格同步：与 layout.syncDir 不同，目录 / 文件 fsync 的任何失败都向上报告（restore-fsync 或结果中的 unsynced）。
+// - 严格同步：与 layout.syncDir 不同，POSIX 目录 / 文件 fsync 的任何失败都向上报告（restore-fsync 或结果中的 unsynced）。
+//   Windows 跳过目录 fsync、仍执行文件 fsync；该跳过属于本平台正常收尾，不产生 unsynced 或 pending。
 //   fsync 只代表系统接受了写入请求，不等于断电安全（macOS 上没有使用 F_FULLFSYNC）。
 // - 整树核对基于 wtf-backup 的有界严格遍历（拒绝链接、特殊文件、多硬链接、跨卷、名称冲突）与按身份读取的校验值，
 //   函数内部完成闭环：开始与结束都复核上级目录链与根目录身份，结束时重新遍历确认集合与每项身份 / 大小 / 时间未变。
@@ -13,15 +14,17 @@ import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { errorMessage, UserError } from './errors';
 import { io, writeAll } from './fsio';
+import { openNoFollow } from './layout';
 import {
   chainIds, CREATE_FLAGS, errCode, hashHandle, hashStoredFile, idOf, isCancelled, READ_FLAGS, readMeta, sameChain, sameStat, unlinkIfSame, walkDiff, walkTree,
   type ManifestEntry, type PartialTracker, type WalkEntry, type WalkOptions,
 } from './wtf-backup';
 
-/** 可替换的严格同步实现（测试用来注入失败）；默认目录同步打开目录本身（不跟随链接）后 fsync */
+/** 可替换的严格同步实现（测试用来注入失败）；POSIX 默认打开目录本身（不跟随链接）后 fsync。 */
 export const strictIo: { syncDir: (dir: string) => Promise<void>; syncFile: (fh: FileHandle) => Promise<void> } = {
   syncDir: async (dir) => {
-    const fh = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    if (process.platform === 'win32') return;
+    const fh = await openNoFollow(dir, constants.O_RDONLY | constants.O_DIRECTORY | (constants.O_NOFOLLOW ?? 0));
     try {
       await fh.sync();
     } finally {
@@ -31,14 +34,23 @@ export const strictIo: { syncDir: (dir: string) => Promise<void>; syncFile: (fh:
   syncFile: (fh) => io.sync(fh),
 };
 
+export type DirectorySyncOutcome = 'synced' | 'skipped-windows';
+
+/** Windows 跳过目录 fsync；POSIX 的同步错误继续向上传递。 */
+export async function syncDirectory(dir: string, platform: NodeJS.Platform = process.platform): Promise<DirectorySyncOutcome> {
+  if (platform === 'win32') return 'skipped-windows';
+  await strictIo.syncDir(dir);
+  return 'synced';
+}
+
 export function fsyncFailed(what: string, err: unknown): UserError {
   const c = errCode(err);
   return new UserError(`无法确认${what}已写入磁盘${c ? `（${c}）` : ''}，为避免中断后无法判断状态，已停止`, 'restore-fsync');
 }
 
-export async function syncDirStrict(dir: string, what: string): Promise<void> {
+export async function syncDirStrict(dir: string, what: string, platform: NodeJS.Platform = process.platform): Promise<void> {
   try {
-    await strictIo.syncDir(dir);
+    await syncDirectory(dir, platform);
   } catch (err) {
     throw fsyncFailed(what, err);
   }
@@ -64,6 +76,8 @@ export interface DurableWriteOptions {
    * （例如占用标记仍完整匹配、目标文件仍是开始时读到的身份与内容）；抛错则放弃本次写入，目标不变。
    */
   beforeRename?: () => Promise<void>;
+  /** 注入平台以测试 Windows 目录同步策略；生产默认 process.platform。 */
+  platform?: NodeJS.Platform;
 }
 
 /**
@@ -121,7 +135,7 @@ export async function writeDurable(file: string, data: Uint8Array, what: string,
   const after = await readMeta(file, data.byteLength, what).catch(() => null);
   if (!after || idOf(after.st) !== id || !after.data.equals(Buffer.from(data))) throw unconfirmed('写入后目标被替换或内容不符，结果无法确认');
   try {
-    await strictIo.syncDir(dir);
+    await syncDirectory(dir, o.platform ?? process.platform);
   } catch (err) {
     // 新内容已经替换到位，但目录项是否写入磁盘未确认：与“没有写入”区分
     const c = errCode(err);
@@ -249,7 +263,7 @@ export interface RemoveResult {
   deleted: number;
   /** 有内容保留时的原因（未删除的内容仍在原处）；null 表示没有保留 */
   kept: string | null;
-  /** 已执行的删除未能确认写入磁盘的原因；null 表示已同步或没有删除 */
+  /** POSIX 删除后目录同步失败的原因；null 表示没有删除、同步成功，或 Windows 按策略跳过目录 fsync。 */
   unsynced: string | null;
 }
 
@@ -261,7 +275,11 @@ export interface RemoveResult {
  * 已不存在的条目视为已删除（中断后继续）。上级目录链或途经目录变化时立即停止，不再删除任何东西。
  * 删除过内容的目录最后严格同步；失败时在 unsynced 中说明“删除已执行但持久性未确认”。不抛错（取消除外）。
  */
-export async function removeVerifiedTree(t: VerifiedTree, signal?: AbortSignal): Promise<RemoveResult> {
+export async function removeVerifiedTree(
+  t: VerifiedTree,
+  signal?: AbortSignal,
+  platform: NodeJS.Platform = process.platform,
+): Promise<RemoveResult> {
   const dirIds = new Map<string, string>(t.walk.filter((e) => e.kind === 'dir').map((e) => [e.rel, idOf(e.st)]));
   dirIds.set('', t.baseId);
   /** 删除过子项的目录（相对 base）与已删除的目录 */
@@ -295,7 +313,7 @@ export async function removeVerifiedTree(t: VerifiedTree, signal?: AbortSignal):
     if (deleted > 0) {
       for (const d of dirs) {
         try {
-          await strictIo.syncDir(d);
+          await syncDirectory(d, platform);
         } catch (err) {
           unsynced = `已删除 ${deleted} 项，但删除结果未能确认写入磁盘（${errCode(err) ?? errorMessage(err)}），中断后可能需要重新清理`;
           break;
@@ -397,12 +415,13 @@ export async function removeVerifiedTree(t: VerifiedTree, signal?: AbortSignal):
  * 删除后严格同步所在目录（失败时在错误中说明删除未确认）。前缀只是内容条件，不单独作为所有权依据
  */
 export async function copyVerifiedFile(
-  srcAbs: string, rel: string, expect: BigIntStats, size: number, sha: string, tracker: PartialTracker, destRel: string, signal: AbortSignal | undefined, onBytes?: (n: number) => void,
+  srcAbs: string, rel: string, expect: BigIntStats, size: number, sha: string, tracker: PartialTracker, destRel: string,
+  signal: AbortSignal | undefined, onBytes?: (n: number) => void, platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
   const bad = (d: string) => changed(`来源「${rel}」`, d);
   let fh: FileHandle;
   try {
-    fh = await open(srcAbs, READ_FLAGS);
+    fh = await openNoFollow(srcAbs, READ_FLAGS);
   } catch (err) {
     throw bad(errCode(err) ?? errorMessage(err));
   }
@@ -428,7 +447,7 @@ export async function copyVerifiedFile(
       if (!sameStat(expect, await fh.stat({ bigint: true }))) throw bad('读取期间发生变化');
     } catch (err) {
       await out.close().catch(() => undefined);
-      const note = await dropPartialCopy(dest, created, destChain, srcAbs, expect, size, sha);
+      const note = await dropPartialCopy(dest, created, destChain, srcAbs, expect, size, sha, platform);
       if (note) throw new UserError(`${errorMessage(err)}；${note}`, err instanceof UserError ? err.code : 'restore-changed');
       throw err;
     }
@@ -444,6 +463,7 @@ export async function copyVerifiedFile(
  */
 async function dropPartialCopy(
   dest: string, created: string | null, destChain: string[] | null, srcAbs: string, expect: BigIntStats, size: number, sha: string,
+  platform: NodeJS.Platform,
 ): Promise<string | null> {
   const dir = path.dirname(dest);
   const kept = `未写完的候选文件无法确认只含本次写入的内容，已保留：${dest}`;
@@ -460,7 +480,7 @@ async function dropPartialCopy(
   if (!again || again.isSymbolicLink() || again.nlink !== 1n || !sameStat(st, again) || !(await chainOk())) return kept;
   if (!(await unlinkIfSame(dest, created))) return kept;
   try {
-    await strictIo.syncDir(dir);
+    await syncDirectory(dir, platform);
   } catch (err) {
     return `未写完的候选文件已删除，但删除结果未能确认写入磁盘（${errCode(err) ?? errorMessage(err)}）：${dest}`;
   }
@@ -477,8 +497,8 @@ export async function isPrefixCopy(candAbs: string, candSt: BigIntStats, srcAbs:
   let src: FileHandle | null = null;
   let cand: FileHandle | null = null;
   try {
-    src = await open(srcAbs, READ_FLAGS);
-    cand = await open(candAbs, READ_FLAGS);
+    src = await openNoFollow(srcAbs, READ_FLAGS);
+    cand = await openNoFollow(candAbs, READ_FLAGS);
     const sst = await src.stat({ bigint: true });
     const cst = await cand.stat({ bigint: true });
     if (!sst.isFile() || sst.nlink !== 1n || !sameStat(expect, sst) || !cst.isFile() || cst.nlink !== 1n || !sameStat(candSt, cst)) return false;
@@ -534,7 +554,12 @@ export interface HeldTargetLock extends TargetLockInfo {
 }
 
 /** 排他新建目标占用标记（0600）并严格同步；已存在报 restore-lock；新建后无法确认身份时保留文件并报错 */
-export async function createTargetLock(p: string, txid: string, nonce: string): Promise<HeldTargetLock> {
+export async function createTargetLock(
+  p: string,
+  txid: string,
+  nonce: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<HeldTargetLock> {
   const info: TargetLockInfo = { txid, nonce, owner: randomBytes(16).toString('hex'), pid: process.pid, createdAt: Date.now() };
   const parentChain = await chainIds(path.dirname(p));
   let fh: FileHandle;
@@ -561,7 +586,7 @@ export async function createTargetLock(p: string, txid: string, nonce: string): 
   }
   await fh.close();
   try {
-    await syncDirStrict(path.dirname(p), '恢复占用标记');
+    await syncDirStrict(path.dirname(p), '恢复占用标记', platform);
   } catch (err) {
     // 标记的目录项未能确认写入：删除本次创建的标记后报错（删除本身同样未确认，调用方按失败处理）
     await unlinkIfSame(p, id);
@@ -615,8 +640,9 @@ export async function assertTargetLock(l: HeldTargetLock): Promise<void> {
 }
 
 /**
- * released：已删除并确认写入磁盘；unsynced：已删除，但删除结果未能确认写入磁盘（中断后标记可能重新出现，
- * 由处理未完成恢复时按持有者规则识别）；kept：标记已被改动、无法确认或无法删除，原样保留
+ * released：已删除并完成本平台的目录收尾（POSIX 同步成功，Windows 按策略跳过目录 fsync）；
+ * unsynced：已删除，但 POSIX 目录同步失败，中断后标记可能重新出现，由处理未完成恢复时按持有者规则识别；
+ * kept：标记已被改动、无法确认或无法删除，原样保留
  */
 export interface LockReleaseResult {
   status: 'released' | 'unsynced' | 'kept';
@@ -624,7 +650,10 @@ export interface LockReleaseResult {
 }
 
 /** 仅当标记仍是本次取得的那一个时删除；否则保留。不抛错 */
-export async function releaseTargetLock(l: HeldTargetLock): Promise<LockReleaseResult> {
+export async function releaseTargetLock(
+  l: HeldTargetLock,
+  platform: NodeJS.Platform = process.platform,
+): Promise<LockReleaseResult> {
   try {
     await assertTargetLock(l);
   } catch {
@@ -634,7 +663,7 @@ export async function releaseTargetLock(l: HeldTargetLock): Promise<LockReleaseR
   if (!chain || !sameChain(chain, l.parentChain)) return { status: 'kept', note: `恢复占用标记 ${l.path} 所在的目录被移动或替换，已保留，请在访达中检查` };
   if (!(await unlinkIfSame(l.path, l.id))) return { status: 'kept', note: `无法删除恢复占用标记 ${l.path}，已保留` };
   try {
-    await strictIo.syncDir(path.dirname(l.path));
+    await syncDirectory(path.dirname(l.path), platform);
   } catch (err) {
     return { status: 'unsynced', note: `恢复占用标记 ${l.path} 已删除，但删除结果未能确认写入磁盘（${errCode(err) ?? errorMessage(err)}）` };
   }

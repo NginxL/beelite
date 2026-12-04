@@ -8,7 +8,7 @@ import { canonicalFileId } from './file-id';
 import { getFlavor } from './flavors';
 import { scanAddonHealth, type HealthOptions } from './health';
 import type { HealthReport } from '../shared/health-types';
-import { inspectLayout, newTxId, pathExists, readFileNoFollow, syncDir, writableLayout, writeFileAtomic, type Layout } from './layout';
+import { inspectLayout, newTxId, pathExists, readFileNoFollow, syncDir, writableLayout, writeFileAtomic, type Layout, type LayoutInfo } from './layout';
 import { downloadToFile, type DownloadOptions, type DownloadResult } from './net';
 import { foldKey, isValidModuleName, resolveInside } from './paths';
 import type { LatestFile } from './provider';
@@ -99,6 +99,8 @@ async function readdirOrEmpty(dir: string): Promise<string[]> {
  */
 interface DrainResult {
   failed: { id: string; error: string }[];
+  /** 已从磁盘删除的条目；仅用于同步本次内存清单。 */
+  removed: string[];
   unsaved: string[];
   saveError: string | null;
 }
@@ -154,7 +156,7 @@ export class AddonManager {
    * 任何无法判定的情况都返回 blocked，并保留 journal、暂存与回收内容；已提交 journal 无法移除时如实抛出（不开始新的事务）。
    * 只有确认没有未完成事务、清单可读之后才做清理；清理失败不阻断，结果在 cleanup 中（没有执行清理时为 null）。
    */
-  private async recoverLocked(l: Layout): Promise<{ dir: DirState; cleanup: GcReport | null }> {
+  private async recoverLocked(l: Layout): Promise<{ dir: DirState; cleanup: GcReport | null; manifest?: Manifest }> {
     const blocked = (message: string) => ({ dir: { status: 'blocked' as const, message }, cleanup: null });
     let journalText: string | null;
     try {
@@ -194,7 +196,13 @@ export class AddonManager {
     } catch (err) {
       return blocked(errorMessage(err));
     }
-    return { dir: { status: 'ok', message: null }, cleanup: await this.gc(l, manifest) };
+    const cleanup = await this.gc(l, manifest);
+    // gc 成功删除待清理条目后会缩减并保存 manifest；同步内存快照，避免 localState 再完整读盘一次。
+    if (cleanup.drained.removed.length > 0 && cleanup.drained.saveError === null) {
+      const removed = new Set(cleanup.drained.removed);
+      manifest = { ...manifest, purgeQueue: manifest.purgeQueue.filter((id) => !removed.has(id)) };
+    }
+    return { dir: { status: 'ok', message: null }, cleanup, manifest };
   }
 
   /**
@@ -248,20 +256,20 @@ export class AddonManager {
         failed.push({ id, error: errorMessage(err) });
       }
     }
-    if (removed.length === 0) return { failed, unsaved: [], saveError: null };
+    if (removed.length === 0) return { failed, removed, unsaved: [], saveError: null };
     try {
       await this.hook('purge-queue-save');
       // 只缩减待删除队列，不会比已提交的清单更大
       await writeFileAtomic(l.manifestPath, serializeManifest({ ...manifest, purgeQueue: manifest.purgeQueue.filter((id) => !removed.includes(id)) }));
     } catch (err) {
       if (isCrash(err)) throw err;
-      return { failed, unsaved: removed, saveError: errorMessage(err) };
+      return { failed, removed, unsaved: removed, saveError: errorMessage(err) };
     }
-    return { failed, unsaved: [], saveError: null };
+    return { failed, removed, unsaved: [], saveError: null };
   }
 
   /** 恢复残留事务并清理；目录还没有艾泽魔方数据时直接返回 ok，不创建任何东西 */
-  private async recoverWithCleanup(root: string): Promise<{ dir: DirState; cleanup: GcReport | null }> {
+  private async recoverWithCleanup(root: string): Promise<{ dir: DirState; cleanup: GcReport | null; info?: LayoutInfo; manifest?: Manifest }> {
     const info = await inspectLayout(root, false);
     if (!info.hasInterface || !(await pathExists(info.l.metaDir))) return { dir: { status: 'ok', message: null }, cleanup: null };
     if (!info.hasMeta) {
@@ -271,7 +279,8 @@ export class AddonManager {
     }
     return this.withLock(info.l.interfaceDir, async () => {
       const again = await inspectLayout(root, false);
-      return this.recoverLocked(again.l);
+      const result = await this.recoverLocked(again.l);
+      return { ...result, info: again };
     });
   }
 
@@ -294,22 +303,32 @@ export class AddonManager {
     const empty: LocalState = { flavorId, profile, dir: null, managed: [], unmanaged: [], recovery: [], cleanup: null, error: null };
     let dir: DirState;
     let report: GcReport | null;
-    let info;
+    let info: LayoutInfo;
+    let manifest: Manifest;
     try {
-      ({ dir, cleanup: report } = await this.recoverWithCleanup(profile.root));
-      info = await inspectLayout(profile.root, false);
+      const recovered = await this.recoverWithCleanup(profile.root);
+      dir = recovered.dir;
+      report = recovered.cleanup;
+      if (recovered.info && recovered.manifest) {
+        // 正常恢复路径已经完成第二次布局检查、manifest 读取与 GC，直接复用，避免重复 I/O。
+        info = recovered.info;
+        manifest = recovered.manifest;
+      } else {
+        info = await inspectLayout(profile.root, false);
+        const l = info.l;
+        manifest = emptyManifest();
+        if (info.hasMeta || (await pathExists(l.metaDir))) {
+          try {
+            manifest = (await readManifest(l)).manifest;
+          } catch (err) {
+            dir = { status: 'blocked', message: errorMessage(err) };
+          }
+        }
+      }
     } catch (err) {
       return { ...empty, error: errorMessage(err) };
     }
     const l = info.l;
-    let manifest = emptyManifest();
-    if (info.hasMeta || (await pathExists(l.metaDir))) {
-      try {
-        manifest = (await readManifest(l)).manifest;
-      } catch (err) {
-        dir = { status: 'blocked', message: errorMessage(err) };
-      }
-    }
     const folders = info.hasAddons ? await scanAddOns(l.addonsDir, suffixes) : [];
     const onDisk = new Map(folders.map((f) => [foldKey(f.name), f]));
     const owned = new Set<string>();

@@ -1,8 +1,8 @@
 {
   "name": "beelite",
   "productName": "BeeLite",
-  "version": "0.3.1",
-  "description": "艾泽魔方 · AzerCube：精简的魔兽世界插件搜索、安装与管理工具（macOS）",
+  "version": "0.4.0",
+  "description": "艾泽魔方 · AzerCube：精简的魔兽世界插件搜索、安装与管理工具（macOS / Windows）",
   "private": true,
   "main": "dist/app/main/main.js",
   "license": "UNLICENSED",
@@ -13,7 +13,10 @@
     "test": "tsc -p tsconfig.test.json && tsc -p tsconfig.web.json && node --test \"build-test/test/**/*.test.js\" \"test/**/*.test.mjs\"",
     "smoke": "tsc -p tsconfig.test.json && node build-test/scripts/smoke.js",
     "start": "npm run build && electron .",
-    "dist": "npm run build && npm run native && electron-builder --mac --arm64 --publish never && node scripts/verify-app.mjs production release/mac-arm64/BeeLite.app",
+    "dist": "npm run dist:mac",
+    "dist:mac": "npm run build && npm run native && electron-builder --mac --arm64 --publish never && node scripts/verify-app.mjs production release/mac-arm64/BeeLite.app",
+    "dist:win": "npm run build && electron-builder --win --x64 --publish never && node scripts/verify-win.mjs",
+    "dist:win:dir": "npm run build && electron-builder --win dir --x64 --publish never",
     "native": "node scripts/fetch-sparkle.mjs && node scripts/build-native.mjs",
     "release:appcast": "node scripts/release-appcast.mjs",
     "e2e:build": "node scripts/build-e2e.mjs"
@@ -77,11 +80,41 @@
         "SUSignedFeedFailureExpirationInterval": 0
       }
     },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "BeeLite-${version}-${arch}-win.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AzerCube",
+      "deleteAppDataOnUninstall": false
+    },
     "electronLanguages": [
       "zh_CN",
       "en"
     ],
     "afterPack": "scripts/after-pack.cjs"
   },
-  "author": "AzerCube"
+  "author": "AzerCube",
+  "engines": {
+    "node": ">=22.12.0"
+  }
 }

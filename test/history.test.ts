@@ -44,6 +44,29 @@ test('记录：受理写入 accepted，结算按同一编号写入结果；新�
   }
 });
 
+test('记录：recordMany 一次写入整批未处理项，顺序与状态完整保留', async () => {
+  const { base, file } = await setup();
+  try {
+    let writes = 0;
+    const s = new HistoryStore(file, {
+      now: () => 1000,
+      write: async (f, text) => { writes++; await writeFileAtomic(f, text); },
+    });
+    await s.recordMany(Array.from({ length: 20 }, (_, i) => ({
+      start: { flavorId: F, root: ROOT, kind: 'update' as const, modId: String(100 + i), name: `M${i}`, batchId: '00000000-0000-0000-0000-000000000000' },
+      outcome: { status: 'not-processed' as const, message: '全部更新已停止，这一项未处理' },
+    })));
+    assert.equal(writes, 1);
+    const raw = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(raw.entries.length, 20);
+    assert.deepEqual(raw.entries.map((e: { name: string }) => e.name), Array.from({ length: 20 }, (_, i) => `M${i}`));
+    assert.ok(raw.entries.every((e: { status: string }) => e.status === 'not-processed'));
+    assert.equal((await s.list(F, ROOT)).entries.length, 20);
+  } finally {
+    await cleanup(base);
+  }
+});
+
 test('记录：上次运行留下的 accepted 显示为结果未确认，不推测成功或回滚；之后的保存把它定格', async () => {
   const { base, file } = await setup();
   try {

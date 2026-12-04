@@ -4,6 +4,8 @@ import type { BackupCatalog, BackupConfigResult, BackupRunResult, BackupScope, B
 import type { HealthReport } from './health-types';
 import type { DiagPreviewResult, DiagSaveResult } from './diagnostic-types';
 import type { RestoreAck, RestorePendingView, RestorePreview, RestoreResolveAck, RestoreResolveResult, RestoreRunResult } from './restore-types';
+import type { ProfileSyncExportResult, ProfileSyncImportResult, ProfileSyncPreviewResult } from './profile-sync-types';
+export type { ProfileSyncSnapshot, ProfileSyncAddon, ProfileSyncMissingAddon, ProfileSyncExportResult, ProfileSyncImportResult, ProfileSyncPreviewResult } from './profile-sync-types';
 
 /** 本地 WTF 恢复的数据类型 */
 export type {
@@ -65,6 +67,8 @@ export interface AppConfig {
   defaultFlavorId: number;
   /** 远端配置不可用时的错误说明；本地功能仍可用 */
   configError: string | null;
+  /** 仅启动引导配置使用：在线配置仍在后台获取，不代表已离线。 */
+  configPending?: boolean;
 }
 
 export interface ModSummary {
@@ -473,6 +477,8 @@ export interface BeeLiteApi {
   watchState(): Promise<AddonWatchSnapshot>;
   onAddonWatch(cb: (s: AddonWatchSnapshot) => void): () => void;
   getConfig(): Promise<AppConfig>;
+  /** 立即返回内置游戏版本，不等待远端配置；旧版 preload 可缺省此方法。 */
+  bootstrapConfig?(): Promise<AppConfig>;
   search(q: SearchQuery): Promise<SearchResult>;
   detail(modId: string, flavorId: number): Promise<ModDetail>;
   latestFile(modId: string, flavorId: number): Promise<ModFileInfo>;
@@ -506,6 +512,12 @@ export interface BeeLiteApi {
   historyRetry(): Promise<HistoryStatusView>;
   historyStatus(): Promise<HistoryStatusView>;
   onHistoryStatus(cb: (s: HistoryStatusView) => void): () => void;
+  /** 导出插件清单与暂停设置；保存位置由主进程选择，取消返回 null。 */
+  profileSyncExport(): Promise<ProfileSyncExportResult | null>;
+  /** 读取并预览迁移包；此阶段不写暂停策略，取消返回 null。 */
+  profileSyncPreview(): Promise<ProfileSyncPreviewResult | null>;
+  /** 用户确认预览后应用：原子合并暂停项并写操作记录；token 一次有效。 */
+  profileSyncApply(token: string): Promise<ProfileSyncImportResult>;
   /**
    * 只读健康检查：root 为界面记录的期望目录（只做比对）。只在用户点击时调用；不恢复事务、不清理、不联网，
    * 适配参考值取自主进程已加载的插件库配置

@@ -137,6 +137,8 @@ export interface RestoreTxnOptions {
   hooks?: RestoreHooks;
   /** 测试注入：进程是否已退出的判断 */
   probePid?: (pid: number) => PidState;
+  /** 目录同步平台策略；生产默认 process.platform，测试可在 macOS 注入 win32。 */
+  platform?: NodeJS.Platform;
 }
 
 interface TxPaths {
@@ -223,6 +225,7 @@ export class WtfRestoreTxn {
   readonly registry: RestoreRegistry;
   private readonly limits: BackupLimits;
   private readonly probe: (pid: number) => PidState;
+  private readonly platform: NodeJS.Platform;
   /** 正在处理的游戏目录（同步占位，防止同一实例重入） */
   private readonly busy = new Set<string>();
   /** 本实例持有、尚未释放的目标占用标记（按游戏目录）：事务未完全结束时保留，处理未完成恢复时可按精确所有权继续使用 */
@@ -233,7 +236,12 @@ export class WtfRestoreTxn {
   constructor(private readonly opts: RestoreTxnOptions) {
     this.limits = opts.limits;
     this.probe = opts.probePid ?? probePid;
-    this.registry = new RestoreRegistry(opts.registryFile, this.probe);
+    this.platform = opts.platform ?? process.platform;
+    this.registry = new RestoreRegistry(opts.registryFile, this.probe, {}, undefined, this.platform);
+  }
+
+  private syncDir(dir: string, what: string): Promise<void> {
+    return syncDirStrict(dir, what, this.platform);
   }
 
   /** 修改登记：已保存但排他标记未能确认释放时，提示收集到本次操作的结果中（不当作没有保存） */
@@ -338,6 +346,7 @@ export class WtfRestoreTxn {
     const next: RestoreJournal = { ...t.journal, ...patch };
     const buf = serializeJournal(next);
     const id = await writeDurable(t.P.journal, buf, '恢复日志', {
+      platform: this.platform,
       beforeRename: async () => {
         await this.assertHeld(t);
         const cur = await readMeta(t.P.journal, MAX_JOURNAL_BYTES, '恢复日志').catch(() => undefined);
@@ -472,7 +481,7 @@ export class WtfRestoreTxn {
       await mkdir(P.control, { mode: 0o700 });
       st = await lstat(P.control, { bigint: true });
       if (st.isSymbolicLink() || !st.isDirectory()) throw new UserError('恢复工作目录被替换，已停止', 'restore-unsafe');
-      await syncDirStrict(t.root, '恢复工作目录');
+      await this.syncDir(t.root, '恢复工作目录');
     }
     if (st.isSymbolicLink() || !st.isDirectory()) throw new UserError(`${P.control} 不是普通文件夹，不能使用`, 'restore-unsafe');
     if (st.dev !== dev) throw new UserError(`${P.control} 与游戏目录不在同一磁盘卷，不能使用`, 'restore-unsafe');
@@ -481,7 +490,7 @@ export class WtfRestoreTxn {
     if (marker === null) {
       const names = await listNames(P.control, MAX_CONTROL_NAMES);
       if (names && names.length > 0) throw new UserError(`${P.control} 中有不认识的内容，艾泽魔方不会使用它`, 'restore-unsafe');
-      await writeDurable(P.marker, Buffer.from(JSON.stringify({ format: RESTORE_FORMAT, kind: 'control', schema: 1 })), '恢复工作目录标记');
+      await writeDurable(P.marker, Buffer.from(JSON.stringify({ format: RESTORE_FORMAT, kind: 'control', schema: 1 })), '恢复工作目录标记', { platform: this.platform });
     } else {
       const v = marker.value as Record<string, unknown> | null;
       if (!v || v.format !== RESTORE_FORMAT || v.kind !== 'control' || v.schema !== 1) throw new UserError(`${P.control} 的标记无法识别，艾泽魔方不会使用它`, 'restore-unsafe');
@@ -496,7 +505,7 @@ export class WtfRestoreTxn {
     const names = (await listNames(P.control, MAX_CONTROL_NAMES)) ?? [];
     if (names.some((n) => n.startsWith(TX_PREFIX))) throw new UserError(`${P.control} 中留有其他恢复的内容，请先处理未完成的恢复`, 'restore-pending');
     // 目标占用：已存在的标记（含持有进程已退出的未登记标记）一律保留，不猜测归属
-    t.lock = await createTargetLock(P.lock, t.txid, t.nonce);
+    t.lock = await createTargetLock(P.lock, t.txid, t.nonce, this.platform);
     this.ownLocks.set(t.root, t.lock);
     const lock = t.lock;
     await this.reg((d) => d.update(t.txid, { controlId: t.controlId, lock: { id: lock.id, owner: lock.owner, pid: lock.pid, createdAt: lock.createdAt } }));
@@ -507,7 +516,7 @@ export class WtfRestoreTxn {
     const txdirId = idOf(txSt);
     t.txdirId = txdirId;
     await this.reg((d) => d.update(t.txid, { txdirId }));
-    await syncDirStrict(P.control, '恢复事务目录');
+    await this.syncDir(P.control, '恢复事务目录');
     const txChain = this.txChainOf(t) as string[];
     await this.saveJournal(t, {});
     await this.step('preparing');
@@ -552,11 +561,11 @@ export class WtfRestoreTxn {
 
     // 候选清单与候选根目录：创建后立即在登记与 journal 中持久证明，之后中断也能按证明识别
     await this.assertHeld(t);
-    const listId = await writeDurable(P.list, list, '候选清单', { beforeRename: () => this.assertHeld(t) });
+    const listId = await writeDurable(P.list, list, '候选清单', { platform: this.platform, beforeRename: () => this.assertHeld(t) });
     t.listProof = { id: listId, sha: sha256(list) };
     const tracker = new PartialTracker(P.candidate, P.tx, txChain);
     await tracker.mkdir('');
-    await syncDirStrict(P.tx, '候选目录');
+    await this.syncDir(P.tx, '候选目录');
     const rootId = await idOrNull(P.candidate);
     if (!rootId) throw changed('候选根目录被移动');
     const proof: RestoreCandidateProof = { listId, listSha: sha256(list), rootId };
@@ -580,11 +589,11 @@ export class WtfRestoreTxn {
       const w = (e.origin === 'snapshot' ? fromSnapshot : fromSafety).get(e.path);
       if (!src || !w || w.kind !== 'file') throw changed(`来源中缺少「${e.path}」`);
       await this.step('staging-file', e.path);
-      await copyVerifiedFile(path.join(src.wtfDir, ...e.path.split('/')), e.path, w.st, e.size ?? 0, e.sha256 ?? '', tracker, e.path, signal);
+      await copyVerifiedFile(path.join(src.wtfDir, ...e.path.split('/')), e.path, w.st, e.size ?? 0, e.sha256 ?? '', tracker, e.path, signal, undefined, this.platform);
       input.onProgress?.(++done, files);
     }
-    for (const e of [...plan.entries].reverse()) if (e.type === 'dir') await syncDirStrict(path.join(P.candidate, ...e.path.split('/')), '候选目录');
-    await syncDirStrict(P.candidate, '候选目录');
+    for (const e of [...plan.entries].reverse()) if (e.type === 'dir') await this.syncDir(path.join(P.candidate, ...e.path.split('/')), '候选目录');
+    await this.syncDir(P.candidate, '候选目录');
     t.candidate = await verifyTree(P.candidate, plan.entries, this.wtfOpts(signal, '候选 WTF'), 'exact', '候选 WTF', { parentChain: txChain, baseId: rootId });
     await this.step('staged');
 
@@ -655,16 +664,16 @@ export class WtfRestoreTxn {
     const { P } = t;
     if (t.journal.before) {
       await rename(P.wtf, P.old);
-      await syncDirStrict(t.root, '游戏目录');
-      await syncDirStrict(P.tx, '恢复事务目录');
+      await this.syncDir(t.root, '游戏目录');
+      await this.syncDir(P.tx, '恢复事务目录');
       await this.step('old-moved');
       await this.gate(t, 'old-moved');
     } else if ((await idOrNull(P.wtf)) !== null) {
       throw changed('替换前出现了新的 WTF');
     }
     await rename(P.candidate, P.wtf);
-    await syncDirStrict(t.root, '游戏目录');
-    await syncDirStrict(P.tx, '恢复事务目录');
+    await this.syncDir(t.root, '游戏目录');
+    await this.syncDir(P.tx, '恢复事务目录');
     await this.step('new-moved');
     await this.gate(t, 'swapped');
     await this.step('before-commit');
@@ -715,16 +724,16 @@ export class WtfRestoreTxn {
       if (both) {
         if ((await idOrNull(P.candidate)) !== null || (await idOrNull(P.wtf)) !== rootId) throw new Error('位置在核对之后发生变化');
         await rename(P.wtf, P.candidate);
-        await syncDirStrict(t.root, '游戏目录');
-        await syncDirStrict(P.tx, '恢复事务目录');
+        await this.syncDir(t.root, '游戏目录');
+        await this.syncDir(P.tx, '恢复事务目录');
       }
       if (oldMoved) {
         await this.assertHeld(t);
         await checkOld();
         if ((await idOrNull(P.wtf)) !== null) throw new Error('WTF 位置出现了其他内容');
         await rename(P.old, P.wtf);
-        await syncDirStrict(t.root, '游戏目录');
-        await syncDirStrict(P.tx, '恢复事务目录');
+        await this.syncDir(t.root, '游戏目录');
+        await this.syncDir(P.tx, '恢复事务目录');
       }
       const w = await idOrNull(P.wtf);
       ok = (before ? w === before && (await idOrNull(P.old)) === null : w === null) && (await idOrNull(P.candidate)) === rootId;
@@ -851,13 +860,13 @@ export class WtfRestoreTxn {
     }
     if (pending.length === 0 && t.controlId && (await idOrNull(P.control)) !== null) {
       try {
-        await syncDirStrict(P.control, '恢复工作目录');
+        await this.syncDir(P.control, '恢复工作目录');
       } catch (err) {
         pending.push(`本次恢复的工作文件已删除，但删除结果未能确认写入磁盘（${errorMessage(err)}）`);
       }
     }
     if (pending.length === 0 && t.lock) {
-      const r = await releaseTargetLock(t.lock);
+      const r = await releaseTargetLock(t.lock, this.platform);
       if (r.status === 'released') {
         this.ownLocks.delete(t.root);
         t.lock = null;
@@ -907,7 +916,7 @@ export class WtfRestoreTxn {
         tree = await verifyTree(P.candidate, t.candidateEntries, this.wtfOpts(undefined, '候选 WTF'), 'exact', '候选 WTF', { parentChain: txChain, baseId: proof.rootId });
         await this.saveJournal(t, { discardCandidate: true });
       }
-      const r = await removeVerifiedTree(tree);
+      const r = await removeVerifiedTree(tree, undefined, this.platform);
       if (r.kept) return `${r.kept}（候选树：${P.candidate}）`;
       if (r.unsynced) return r.unsynced;
       return null;
@@ -931,7 +940,7 @@ export class WtfRestoreTxn {
       const oldId = await idOrNull(P.old);
       if (oldId === null) {
         if (!t.journal.discardOld) return `恢复前的原件不在工作目录中（${P.old}），无法确认它的去向，保留为待处理`;
-        await syncDirStrict(P.tx, '原件的删除');
+        await this.syncDir(P.tx, '原件的删除');
         return null;
       }
       if (oldId !== before) return `恢复前的原件位置被替换，已保留：${P.old}`;
@@ -945,7 +954,7 @@ export class WtfRestoreTxn {
         if (t.live && walkDiff(t.live.walk, tree.walk)) return `恢复前的原件在恢复期间被改动，已保留：${P.old}`;
         await this.saveJournal(t, { discardOld: true });
       }
-      const r = await removeVerifiedTree(tree);
+      const r = await removeVerifiedTree(tree, undefined, this.platform);
       if (r.kept) return `${r.kept}（恢复前的原件：${P.old}）`;
       if (r.unsynced) return r.unsynced;
       return null;
@@ -1080,10 +1089,10 @@ export class WtfRestoreTxn {
     }
     if (proof) {
       // 标记已不存在（或刚删除）：确认删除写入磁盘后清除证明
-      await syncDirStrict(P.control, '旧的恢复占用标记的删除');
+      await this.syncDir(P.control, '旧的恢复占用标记的删除');
       await this.reg((d) => d.update(entry.txid, { lock: null }));
     }
-    const lock = await createTargetLock(P.lock, entry.txid, entry.nonce);
+    const lock = await createTargetLock(P.lock, entry.txid, entry.nonce, this.platform);
     this.ownLocks.set(entry.root, lock);
     await this.reg((d) => d.update(entry.txid, { lock: { id: lock.id, owner: lock.owner, pid: lock.pid, createdAt: lock.createdAt } }));
     return lock;
@@ -1236,8 +1245,8 @@ export class WtfRestoreTxn {
       await this.assertHeld(t);
       if ((await idOrNull(P.wtf)) !== null) return this.pendingResult(t, 'blocked', 'WTF 在处理期间出现，原件保留，未放回');
       await rename(P.old, P.wtf);
-      await syncDirStrict(root(t), '游戏目录');
-      await syncDirStrict(P.tx, '恢复事务目录');
+      await this.syncDir(root(t), '游戏目录');
+      await this.syncDir(P.tx, '恢复事务目录');
       await this.saveJournal(t, { state: 'rolled-back' });
       return this.dispatch(entry, t, ports);
     }
@@ -1253,14 +1262,14 @@ export class WtfRestoreTxn {
       if (C !== null) return this.pendingResult(t, 'blocked', `候选位置已被占用，不会回滚：${P.candidate}`);
       await this.assertHeld(t);
       await rename(P.wtf, P.candidate);
-      await syncDirStrict(root(t), '游戏目录');
-      await syncDirStrict(P.tx, '恢复事务目录');
+      await this.syncDir(root(t), '游戏目录');
+      await this.syncDir(P.tx, '恢复事务目录');
       if (before) {
         if ((await idOrNull(P.wtf)) !== null) return this.pendingResult(t, 'blocked', `WTF 在处理期间出现，原件保留于 ${P.old}`);
         await this.assertHeld(t);
         await rename(P.old, P.wtf);
-        await syncDirStrict(root(t), '游戏目录');
-        await syncDirStrict(P.tx, '恢复事务目录');
+        await this.syncDir(root(t), '游戏目录');
+        await this.syncDir(P.tx, '恢复事务目录');
       }
       await this.saveJournal(t, { state: 'rolled-back' });
       return this.dispatch(entry, t, ports);

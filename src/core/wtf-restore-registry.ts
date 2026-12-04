@@ -230,6 +230,8 @@ export class RestoreRegistry {
     private readonly hooks: RegistryHooks = {},
     /** 排他标记已存在时的等待间隔与次数（测试可调低） */
     private readonly wait: { ms: number; tries: number } = { ms: LOCK_WAIT_MS, tries: LOCK_WAIT_TRIES },
+    /** 目录同步平台策略；测试可在 macOS 上注入 win32。 */
+    private readonly platform: NodeJS.Platform = process.platform,
   ) {}
 
   async load(): Promise<RestoreRegData> {
@@ -269,6 +271,7 @@ export class RestoreRegistry {
         const text = JSON.stringify({ format: RESTORE_FORMAT, kind: 'registry', schema: 1, entries: draft.data.entries, receipts: draft.data.receipts });
         if (Buffer.byteLength(text, 'utf8') > MAX_REGISTRY_BYTES) throw new UserError('恢复登记将超过大小上限，未保存', 'restore-registry');
         await writeDurable(this.file, Buffer.from(text, 'utf8'), '恢复登记', {
+          platform: this.platform,
           beforeRename: async () => {
             await this.hooks.step?.('before-rename');
             await this.assertUnchanged(lock, start.id, start.sha);
@@ -280,7 +283,7 @@ export class RestoreRegistry {
     } catch (err) {
       failure = err ?? new Error('恢复登记修改失败');
     }
-    const rel = await releaseTargetLock(lock);
+    const rel = await releaseTargetLock(lock, this.platform);
     const warning = rel.status === 'released' ? null : `恢复登记的排他标记未能正常释放：${rel.note ?? lock.path}`;
     if (failure || !out) {
       if (!warning) throw failure;
@@ -315,7 +318,7 @@ export class RestoreRegistry {
     const dir = path.dirname(p);
     for (let i = 0; ; i++) {
       try {
-        return await createTargetLock(p, REGISTRY_LOCK_TXID, randomBytes(16).toString('hex'));
+        return await createTargetLock(p, REGISTRY_LOCK_TXID, randomBytes(16).toString('hex'), this.platform);
       } catch (err) {
         if (!(err instanceof UserError && err.code === 'restore-lock-busy')) throw err;
       }
@@ -334,7 +337,7 @@ export class RestoreRegistry {
     const chainNow = await chainIds(dir).catch(() => null);
     if (!again || idOf(again.st) !== idOf(cur.st) || !sameLockInfo(again.info, info) || !chainNow || !sameChain(chainNow, chain) || this.probe(info.pid) !== 'gone') return false;
     if (!(await unlinkIfSame(p, idOf(cur.st)))) return false;
-    await syncDirStrict(dir, '恢复登记的旧排他标记的删除');
+    await syncDirStrict(dir, '恢复登记的旧排他标记的删除', this.platform);
     return true;
   }
 }

@@ -86,6 +86,11 @@ export function focusSearch(): void {
   input?.focus();
 }
 
+/** 远端分类在首屏后到达时只更新分类条，不重置用户已经输入的搜索条件。 */
+export function refreshCategories(): void {
+  if (chipsEl) renderChips();
+}
+
 function newSearch(): void {
   ds.keyword = input.value.trim();
   ds.offset = 0;

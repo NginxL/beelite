@@ -21,8 +21,9 @@
 import type { BackupAnomalyKind, BackupCatalog, BackupConfigResult, BackupPhase, BackupScope, BackupSnapshotInfo, BackupState, BackupTaskInfo, BackupTaskSnapshot } from '../shared/types';
 import { MAX_BACKUP_SCOPE_CHARACTERS } from '../shared/backup-types.js';
 import { confirmDialog, h, mount, spinner, toast, type Child } from './dom.js';
-import { errMsg, formatDateTime } from './format.js';
+import { errMsg, fileManagerLabel, formatDateTime } from './format.js';
 import { clearRestoreNotice, notRestorable, openRestorePreview, restoreBlockReason, restoreNotice, restoreOriginText, type RestoreNotice } from './restore.js';
+import { exportProfileConfig, importProfileConfig, profileSyncBusy } from './profile-sync.js';
 import { api, currentTarget, emit, flavorName, isBusy, on, state, stillTarget, targetKey, type Target } from './state.js';
 
 const BUSY = {
@@ -769,9 +770,14 @@ function restoreCharsScroll(top: number): void {
 
 function headParts(t: Target | null): Child[] {
   const loadingNow = t ? backupLoading(t) : false;
+  const syncBusy = profileSyncBusy();
   return [
     h('span', { class: 'page-title', text: '配置备份' }),
-    t ? fk('refresh', h('button', { class: 'btn btn-sm', disabled: loadingNow, on: { click: () => refreshBackup(t) } }, loadingNow ? [spinner(true), '读取中'] : '刷新备份状态')) : null,
+    h('div', { class: 'backup-head-actions' },
+      h('button', { class: 'btn btn-sm', disabled: syncBusy, on: { click: () => void exportProfileConfig() } }, '导出迁移配置'),
+      h('button', { class: 'btn btn-sm', disabled: syncBusy, on: { click: () => void importProfileConfig() } }, '导入迁移配置'),
+      t ? fk('refresh', h('button', { class: 'btn btn-sm', disabled: loadingNow, on: { click: () => refreshBackup(t) } }, loadingNow ? [spinner(true), '读取中'] : '刷新备份状态')) : null,
+    ),
   ];
 }
 
@@ -980,7 +986,7 @@ function enabledParts(t: Target, s: BackupState): HTMLElement[] {
       title: busyTitle || stale || (s.error ?? '') || (draft && !draft.scope ? draft.text : ''),
       on: { click: () => void runBackup(t) },
     }, isBusy(BUSY.run) ? [spinner(true), '备份中'] : '创建备份')),
-    ready ? fk('reveal', h('button', { class: 'btn', on: { click: () => void reveal(t, null) } }, '在访达中查看')) : null,
+    ready ? fk('reveal', h('button', { class: 'btn', on: { click: () => void reveal(t, null) } }, `在${fileManagerLabel()}中查看`)) : null,
     fk('replace', h('button', { class: 'btn', disabled: active, title: busyTitle, on: { click: () => void enableBackup(t, s.containerPath, true) } }, '更换保存位置')),
     fk('disable', h('button', { class: 'btn btn-text', disabled: active, title: busyTitle, on: { click: () => void disableBackup(t, s.containerPath) } }, '关闭备份')),
   ));
@@ -1157,7 +1163,7 @@ function snapshotRow(t: Target, s: BackupState, x: BackupSnapshotInfo, active: b
         title: restoreWhy ?? '读取这份备份与当前完整 WTF，显示恢复会新增、覆盖与删除的内容；预览不改动任何文件',
         on: { click: () => openRestorePreview(t, x, { usage: s.usage, limits: s.limits }, () => focusControl(`restore:${x.id}`)) },
       }, '预览恢复…')) : null,
-      fk(`reveal:${x.id}`, h('button', { class: 'btn btn-sm', on: { click: () => void reveal(t, x.id) } }, '在访达中显示')),
+      fk(`reveal:${x.id}`, h('button', { class: 'btn btn-sm', on: { click: () => void reveal(t, x.id) } }, `在${fileManagerLabel()}中显示`)),
     ),
   );
 }
@@ -1174,7 +1180,7 @@ function limitsBox(s: BackupState): HTMLElement {
     fk('limits', h('summary', { text: '备份限制' })),
     h('div', { class: 'backup-meta' },
       h('div', { text: `每个保存位置最多 ${l.maxSnapshots} 份、共 ${bytesText(l.maxTotalBytes)}（全部 WTF 与按账号、角色的备份合计）；单份最多 ${bytesText(l.maxSnapshotBytes)}、${l.maxEntries} 个文件与文件夹；单个文件最多 ${bytesText(l.maxFileBytes)}。` }),
-      h('div', { text: '达到上限后不能再创建备份，艾泽魔方不会自动删除旧备份；请在访达中自行整理，或更换保存位置。' }),
+      h('div', { text: `达到上限后不能再创建备份，艾泽魔方不会自动删除旧备份；请在${fileManagerLabel()}中自行整理，或更换保存位置。` }),
       h('div', { text: '所选范围内遇到符号链接、特殊文件或复制期间被改动的文件时，整份备份会停止；未完成的副本不会作为可用备份。若有临时内容未能清理，会明确提示保留的位置。' }),
       h('div', { text: '所选账号或角色在读取列表后被移动、改名或删除时，本次备份会停止，不会改为备份全部 WTF；重新读取后再选择即可。' }),
     ),

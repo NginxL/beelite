@@ -27,6 +27,7 @@ const api: BeeLiteApi = {
     };
   },
   getConfig: () => invoke('config:get'),
+  bootstrapConfig: () => invoke('config:bootstrap'),
   search: (q) => invoke('mods:search', q),
   detail: (modId, flavorId) => invoke('mods:detail', modId, flavorId),
   latestFile: (modId, flavorId) => invoke('mods:latest', modId, flavorId),
@@ -63,6 +64,9 @@ const api: BeeLiteApi = {
   historyList: (flavorId, root) => invoke('history:list', flavorId, root),
   historyRetry: () => invoke('history:retry'),
   historyStatus: () => invoke('history:status'),
+  profileSyncExport: () => invoke('profileSync:export'),
+  profileSyncPreview: () => invoke('profileSync:preview'),
+  profileSyncApply: (token) => invoke('profileSync:apply', token),
   healthCheck: (flavorId, root) => invoke('health:check', flavorId, root),
   onHistoryStatus: (cb) => {
     const listener = (_e: IpcRendererEvent, s: HistoryStatusView) => cb(s);

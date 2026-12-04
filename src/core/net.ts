@@ -13,7 +13,7 @@ export const ALLOWED_HOSTS: ReadonlySet<string> = new Set([
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
-const USER_AGENT = 'BeeLite/0.1 (macOS addon manager)';
+const USER_AGENT = process.platform === 'win32' ? 'BeeLite/0.3 (Windows addon manager)' : 'BeeLite/0.1 (macOS addon manager)';
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 

@@ -5,7 +5,7 @@ import { applyBackupTask, backupNavBadge, initBackup, setBackupPageOpen, syncBac
 import { initClientUpdate } from './client-update.js';
 import { initDetail } from './detail.js';
 import { initDiagnostics, type DiagTarget } from './diagnostics.js';
-import { initDiscover, focusSearch } from './discover.js';
+import { initDiscover, focusSearch, refreshCategories } from './discover.js';
 import type { AddonWatchSnapshot } from '../shared/types';
 import { byId, h, mount, spinner, toast } from './dom.js';
 import { errMsg } from './format.js';
@@ -13,7 +13,7 @@ import { initLocal, showManagedTab } from './local.js';
 import { initRestore, refreshPending, restoreNavBadge } from './restore.js';
 import { handleTask, syncTasks } from './tasks.js';
 import {
-  api, applyActivity, applyHistoryStatus, applyTask, applyWatch, bindDirectory, flavorName, isBusy, on, onActivityAccepted, pendingByFlavor, setFlavor, state, syncActivity,
+  api, applyActivity, applyHistoryStatus, applyTask, applyWatch, bindDirectory, emit, flavorName, isBusy, on, onActivityAccepted, pendingByFlavor, setFlavor, state, syncActivity,
   syncHistoryStatus, syncWatch, unbindDirectory,
 } from './state.js';
 
@@ -133,7 +133,8 @@ function renderFlavorOptions(pending = pendingByFlavor()): void {
   const labels = flavors.map((f) => {
     const ver = f.versions[0] ? ` · ${f.versions[0]}` : '';
     const n = pending.get(f.id);
-    return `${f.name}${ver}${f.online ? '' : '（离线）'}${n ? `（${n} 个可更新）` : ''}`;
+    const availability = f.online ? '' : state.config?.configPending ? '（更新中）' : '（离线）';
+    return `${f.name}${ver}${availability}${n ? `（${n} 个可更新）` : ''}`;
   });
   // 标签没变时不重建，避免打断正在展开的下拉框
   const current = Array.from(flavorSelect.options, (o) => o.textContent);
@@ -207,10 +208,32 @@ function bindUi(): void {
   renderBackupBadge();
 }
 
+/** 首屏使用内置版本定义后，再用远端分类、版本号和健康检查参考值更新界面。 */
+async function refreshOnlineConfig(): Promise<void> {
+  try {
+    const cfg = await api().getConfig();
+    state.config = cfg;
+    if (cfg.configError) {
+      configWarn.textContent = cfg.configError;
+      configWarn.classList.remove('hidden');
+    } else configWarn.classList.add('hidden');
+    renderFlavorOptions();
+    refreshCategories();
+    // 未托管插件的兼容性标签依赖远端 Interface 参考值，配置到达后重绘一次本地页。
+    emit('local');
+  } catch (err) {
+    configWarn.textContent = `在线配置暂不可用：${errMsg(err)}（本地插件管理仍可使用）`;
+    configWarn.classList.remove('hidden');
+  }
+}
+
 async function loadConfig(): Promise<void> {
   const page = byId('page-discover');
   try {
-    const cfg = await api().getConfig();
+    // 新 preload 先返回本地引导配置；旧测试 / 旧 preload 回退到原来的单次远端等待。
+    const bootstrapApi = api().bootstrapConfig;
+    const bootstrap = bootstrapApi ? await bootstrapApi() : null;
+    const cfg = bootstrap ?? await api().getConfig();
     state.config = cfg;
     if (cfg.configError) {
       configWarn.textContent = `在线配置暂不可用：${cfg.configError}（本地插件管理仍可使用）`;
@@ -223,6 +246,7 @@ async function loadConfig(): Promise<void> {
     initLocal(byId('page-local'));
     initDetail();
     setFlavor(id);
+    if (bootstrap) void refreshOnlineConfig();
     // 配置加载期间用户可能已切到其他页面：只在仍停留在发现插件时聚焦搜索框
     if (currentPage === 'discover') focusSearch();
   } catch (err) {

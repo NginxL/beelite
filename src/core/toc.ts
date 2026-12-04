@@ -51,12 +51,31 @@ export function selectToc(folder: string, files: string[], suffixes: readonly st
 async function readSmall(file: string): Promise<string> {
   const fh = await open(file, 'r');
   try {
-    const buf = Buffer.alloc(MAX_TOC_BYTES);
-    const { bytesRead } = await fh.read(buf, 0, MAX_TOC_BYTES, 0);
+    const st = await fh.stat();
+    if (st.size === 0) return '';
+    // 普通 TOC 只有几 KiB：按实际大小分配，避免并发扫描时为每个文件固定保留 256 KiB。
+    const capacity = Math.min(MAX_TOC_BYTES, Number(st.size));
+    const buf = Buffer.alloc(capacity);
+    const { bytesRead } = await fh.read(buf, 0, capacity, 0);
     return buf.subarray(0, bytesRead).toString('utf8');
   } finally {
     await fh.close();
   }
+}
+
+/** 有界并发 map：避免网络盘上逐个目录等待，也不会同时打开成百上千个句柄。 */
+export async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      out[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return out;
 }
 
 export async function readFolderToc(dir: string, folder: string, suffixes: readonly string[]): Promise<TocInfo | null> {
@@ -79,17 +98,13 @@ export async function scanAddOns(addonsDir: string, suffixes: readonly string[])
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw err;
   }
-  const out: LocalFolder[] = [];
-  for (const e of entries) {
-    if (e.name.startsWith('.')) continue;
-    if (e.isSymbolicLink()) {
-      out.push({ name: e.name, toc: null, symlink: true });
-      continue;
-    }
-    if (!e.isDirectory()) continue;
-    const st = await lstat(path.join(addonsDir, e.name));
-    if (!st.isDirectory()) continue;
-    out.push({ name: e.name, toc: await readFolderToc(path.join(addonsDir, e.name), e.name, suffixes), symlink: false });
-  }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+  const candidates = entries.filter((e) => !e.name.startsWith('.') && (e.isSymbolicLink() || e.isDirectory()));
+  const out = await mapLimited(candidates, 8, async (e): Promise<LocalFolder | null> => {
+    if (e.isSymbolicLink()) return { name: e.name, toc: null, symlink: true };
+    const dir = path.join(addonsDir, e.name);
+    const st = await lstat(dir);
+    if (!st.isDirectory()) return null;
+    return { name: e.name, toc: await readFolderToc(dir, e.name, suffixes), symlink: false };
+  });
+  return out.filter((f): f is LocalFolder => f !== null).sort((a, b) => a.name.localeCompare(b.name));
 }

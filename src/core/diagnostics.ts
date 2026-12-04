@@ -12,7 +12,7 @@
 //   （设置中的全部绑定 + 主进程给出的保护列表 + 设置与操作记录所在目录），任何一项无法确认即拒绝，不当作空集合。
 //   每次读取自身前后核对设置内容与保护配置变更计数（epoch），计数在整个保存期间必须不变。
 //   新文件以 O_RDWR | O_EXCL | O_NOFOLLOW、0600 创建，不覆盖任何已有路径；每段写入之前都复核原目录链、文件身份与
-//   已写入前缀的逐字节内容，写完、fsync、目录 fsync 后再逐字节读回整份内容，全部一致才算保存。
+//   已写入前缀的逐字节内容，写完、文件 fsync（POSIX 再做目录 fsync，Windows 明确跳过）后再逐字节读回整份内容，全部一致才算保存。
 //   失败时只删除可确认是本次文件且内容恰为已确认写入前缀的路径；外部改动（含同 inode 改写）一律保留并如实返回。
 //   只防本应用自身与常见的意外替换，不承诺防住同权限恶意进程在检查与操作之间的竞态。
 import { createHash, randomBytes } from 'node:crypto';
@@ -42,7 +42,7 @@ import type { HistoryKind, HistoryStatus } from '../shared/types';
 import { FILE_ID_RE } from './file-id';
 import { getFlavor } from './flavors';
 import { DEFAULT_HISTORY_LIMITS } from './history';
-import { layoutFor, MAX_METADATA_BYTES } from './layout';
+import { layoutFor, MAX_METADATA_BYTES, openNoFollow } from './layout';
 import { foldKey } from './paths';
 import { parseSettings } from './profiles';
 import { parseManifest, type Manifest } from './store';
@@ -190,7 +190,7 @@ async function readSource(file: string, max: number): Promise<SourceRead> {
   if (before.kind === 'fail') return { kind: 'fail', reason: before.reason };
   let fh;
   try {
-    fh = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fh = await openNoFollow(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
   } catch (err) {
     const code = errCode(err);
     if (code === 'ENOENT') return { kind: 'absent' };
@@ -354,7 +354,7 @@ async function ownedOnDisk(bytes: Buffer, target: string, dir: string, chainKey:
   if (before.kind !== 'ok' || before.key !== chainKey) return 'retained-parent-changed';
   let fh: FileHandle;
   try {
-    fh = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fh = await openNoFollow(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
   } catch (err) {
     const code = errCode(err);
     if (code === 'ENOENT') return 'absent';
@@ -382,9 +382,10 @@ async function ownedOnDisk(bytes: Buffer, target: string, dir: string, chainKey:
   return 'ok';
 }
 
-/** 目录 fsync：任何失败都抛出（不同于 layout.syncDir 的忽略） */
-async function syncDirStrict(dir: string): Promise<void> {
-  const fh = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+/** 目录 fsync：POSIX 上任何失败都抛出；Windows 明确跳过，文件内容仍由 fh.sync() 确认。 */
+async function syncDirStrict(dir: string, platform: string): Promise<void> {
+  if (platform === 'win32') return;
+  const fh = await openNoFollow(dir, constants.O_RDONLY | constants.O_DIRECTORY | (constants.O_NOFOLLOW ?? 0));
   try {
     await fh.sync();
   } finally {
@@ -749,11 +750,13 @@ export class DiagnosticsService {
     } catch {
       return 'sync-failed';
     }
-    try {
-      await this.step('save-parent-sync');
-      await syncDirStrict(dir);
-    } catch {
-      return 'parent-sync-failed';
+    if ((this.opts.platform ?? process.platform) !== 'win32') {
+      try {
+        await this.step('save-parent-sync');
+        await syncDirStrict(dir, this.opts.platform ?? process.platform);
+      } catch {
+        return 'parent-sync-failed';
+      }
     }
     return null;
   }
@@ -836,8 +839,10 @@ export class DiagnosticsService {
     } catch (err) {
       return errCode(err) === 'ENOENT' ? 'absent' : 'remove-failed';
     }
+    const platform = this.opts.platform ?? process.platform;
+    if (platform === 'win32') return 'removed';
     try {
-      await syncDirStrict(dir);
+      await syncDirStrict(dir, platform);
       return 'removed';
     } catch {
       return 'removed-unsynced';
